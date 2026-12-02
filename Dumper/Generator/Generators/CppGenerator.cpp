@@ -6278,9 +6278,9 @@ namespace Offsets
 {{
 	constexpr uintptr_t GObjects       = 0x{:08X};
 	constexpr uintptr_t GNames         = 0x{:08X};
-	// Fast path for GetEngine(); skipped if 0 or bForceNoGEngineInSDK is true, falling back to a GObjects scan.
+	// If 0 or bForceNoGEngineInSDK is true, GetEngine() will fall back to find GEngine via GObjects scan at runtime.
 	constexpr uintptr_t GEngine        = 0x{:08X};
-	// Fast path for GetWorld(); skipped if 0 or bForceNoGWorldInSDK is true, falling back to Engine->GameViewport->World.
+	// If 0 or bForceNoGWorldInSDK is true, GetWorld() will fall back to find GWorld via Engine->GameViewport->World at runtime.
 	constexpr uintptr_t GWorld         = 0x{:08X};
 	constexpr uintptr_t ProcessEvent   = 0x{:08X};
 	constexpr int32 ProcessEventIdx    = 0x{:08X};

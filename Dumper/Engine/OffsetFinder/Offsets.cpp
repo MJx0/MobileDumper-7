@@ -2098,12 +2098,15 @@ void FInSDKOffsets::InitUEngineAndUWorld()
 	if (!MD7::Globals::GSettings.CppGenerator.bForceNoGEngineInSDK)
 		ClassNames.push_back("Engine");
 	else
-		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitUEngineAndUWorld: Skipping GEngine, bForceNoGEngineInSDK is set.\n");
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitUEngineAndUWorld: bForceNoGEngineInSDK is set, SDK will find GEngine from ObjectArray at runtime.\n");
 
 	if (!MD7::Globals::GSettings.CppGenerator.bForceNoGWorldInSDK)
 		ClassNames.push_back("World");
 	else
-		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitUEngineAndUWorld: Skipping GWorld, bForceNoGWorldInSDK is set.\n");
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitUEngineAndUWorld: bForceNoGWorldInSDK is set, SDK will find GWorld via GEngine->GameViewport->World at runtime.\n");
+
+	if (ClassNames.empty())
+		return;
 
 	const std::unordered_map<std::string, uintptr_t> Offsets = OffsetFinder::FindStaticOffsets(ClassNames);
 
@@ -2112,8 +2115,11 @@ void FInSDKOffsets::InitUEngineAndUWorld()
 	if (auto It = Offsets.find("World"); It != Offsets.end())
 		this->Statics.GWorld = It->second;
 
-	if (this->Statics.GEngine != 0 && this->Statics.GWorld == 0 && !MD7::Globals::GSettings.CppGenerator.bForceNoGWorldInSDK)
-		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitUEngineAndUWorld: GWorld wasn't found, Falling back to GEngine->GameViewport->World\n");
+	if (this->Statics.GEngine == 0 && !MD7::Globals::GSettings.CppGenerator.bForceNoGEngineInSDK)
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitUEngineAndUWorld: GEngine static offset wasn't found, SDK will fall back to getting GEngine from ObjectArray at runtime.\n");
+
+	if (this->Statics.GWorld == 0 && !MD7::Globals::GSettings.CppGenerator.bForceNoGWorldInSDK)
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitUEngineAndUWorld: GWorld static offset wasn't found, SDK will fall back to getting GWorld via GEngine->GameViewport->World at runtime.\n");
 }
 
 void FInSDKOffsets::InitFText()
