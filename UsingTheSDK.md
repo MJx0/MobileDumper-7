@@ -56,6 +56,7 @@ there's a matching function in a second namespace, `DecryptionUtils`, next to `I
 | `DecryptGNames(uintptr_t)` / `DecryptGObjects(uintptr_t)` | the two global pointers |
 | `DecryptGEngine(uintptr_t)` / `DecryptGWorld(uintptr_t)` | the `GEngine`/`GWorld` static offsets used by `UEngine::GetEngine()`/`UWorld::GetWorld()` |
 | `DecryptFNameChunk(uintptr_t, int32)` / `DecryptFNameEntry(uintptr_t, int32)` | the name container's chunk/block table and its entries |
+| `DecryptObjectsChunk(uintptr_t, int32)` | the chunk address within object array, indexed by its slot |
 | `DecryptFObjectItemEntry(UObject*)` | the `UObject*` inside each `FUObjectItem` |
 | `DecryptFNameUTF8/16/32(CharT*, int32)` | the name characters, in place |
 
@@ -77,12 +78,31 @@ real examples.
 ### 2.3 Overriding a default permanently
 
 Every override lives under `GSettings.CppGenerator`, grouped by which generated namespace it belongs
-to: `InSDKUtils.GetImageBaseFuncBody` / `.GetGNamesFuncBody` / `.GetGObjectsBody` /
-`.GetNameByIndexFuncBody` / `.GetObjectByIndexFuncBody`, and `DecryptionUtils.DecryptGNamesFuncBody` /
-`.DecryptGObjectsFuncBody` / `.DecryptGEngineFuncBody` / `.DecryptGWorldFuncBody` /
-`.DecryptFNameChunkFuncBody` / `.DecryptFNameEntryFuncBody` /
-`.DecryptFObjectItemEntryFuncBody` / `.DecryptFNameUTF8FuncBody` / `.DecryptFNameUTF16FuncBody` /
-`.DecryptFNameUTF32FuncBody` — all in [Dumper/Settings.h](Dumper/Settings.h). Setting one replaces that
+to:
+
+`InSDKUtils`
+
+- `.GetImageBaseFuncBody`
+- `.GetGNamesFuncBody`
+- `.GetGObjectsBody`
+- `.GetNameByIndexFuncBody`
+- `.GetObjectByIndexFuncBody`
+
+`DecryptionUtils`
+
+- `.DecryptGNamesFuncBody`
+- `.DecryptGObjectsFuncBody`
+- `.DecryptGEngineFuncBody`
+- `.DecryptGWorldFuncBody`
+- `.DecryptFNameChunkFuncBody`
+- `.DecryptFNameEntryFuncBody`
+- `.DecryptObjectsChunkFuncBody`
+- `.DecryptFObjectItemEntryFuncBody`
+- `.DecryptFNameUTF8FuncBody`
+- `.DecryptFNameUTF16FuncBody`
+- `.DecryptFNameUTF32FuncBody`
+
+all in [Dumper/Settings.h](Dumper/Settings.h). Setting one replaces that
 body in every SDK generated afterwards, which is the better option than re-editing a regenerated file.
 An empty setting keeps the generated default.
 
