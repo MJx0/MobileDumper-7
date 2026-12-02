@@ -429,7 +429,7 @@ bool Generator::InitNames(std::string& OutErrorString)
 
 		const FNamePoolLayout* L = static_cast<const FNamePoolLayout*>(MD7::Globals::GLayouts.NamesLayout.get());
 		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitNames: Layout FNamePool\n");
-		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitNames:   Blocks +0x{:03X} -> 0x{:X}\n", (uint32_t)L->Blocks, MD7::Globals::GDecryptCallbacks.NamePool.Blocks({.Address = MD7::Globals::GNames + L->Blocks, .RawValue = MD7::Globals::GMemory->Read<uintptr_t>(MD7::Globals::GNames + L->Blocks)}));
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitNames:   Blocks +0x{:X} -> 0x{:X}\n", (uint32_t)L->Blocks, MD7::Globals::GDecryptCallbacks.NameStorage.Chunk({.Address = MD7::Globals::GNames + L->Blocks, .Index = 0, .RawValue = MD7::Globals::GMemory->Read<uintptr_t>(MD7::Globals::GNames + L->Blocks)}));
 		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitNames:   BlocksBit = 0x{:X}\n", (uint32_t)L->BlocksBit);
 		if (L->MaxChunkIndex != -1)
 			MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitNames:   MaxChunkIndex +0x{:03X} -> {} (optional)\n", (uint32_t)L->MaxChunkIndex, MD7::Globals::GDecryptCallbacks.NamePool.MaxChunkIndex({.Address = MD7::Globals::GNames + L->MaxChunkIndex, .RawValue = MD7::Globals::GMemory->Read<int32>(MD7::Globals::GNames + L->MaxChunkIndex)}));
@@ -447,7 +447,7 @@ bool Generator::InitNames(std::string& OutErrorString)
 	{
 		const FNameArrayLayout* L = static_cast<const FNameArrayLayout*>(MD7::Globals::GLayouts.NamesLayout.get());
 		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitNames: Layout TNameEntryArray\n");
-		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitNames:   Chunks +0x{:03X} -> 0x{:X}\n", (uint32_t)L->Chunks, MD7::Globals::GDecryptCallbacks.NameArray.Chunks({.Address = MD7::Globals::GNames + L->Chunks, .RawValue = MD7::Globals::GMemory->Read<uintptr_t>(MD7::Globals::GNames + L->Chunks)}));
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitNames:   Chunks +0x{:X} -> 0x{:X}\n", (uint32_t)L->Chunks, MD7::Globals::GDecryptCallbacks.NameStorage.Chunk({.Address = MD7::Globals::GNames + L->Chunks, .Index = 0, .RawValue = MD7::Globals::GMemory->Read<uintptr_t>(MD7::Globals::GNames + L->Chunks)}));
 		if (L->NumElements != -1)
 			MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitNames:   NumElements +0x{:03X} -> {} (optional)\n", (uint32_t)L->NumElements, MD7::Globals::GDecryptCallbacks.NameArray.NumElements({.Address = MD7::Globals::GNames + L->NumElements, .RawValue = MD7::Globals::GMemory->Read<int32>(MD7::Globals::GNames + L->NumElements)}));
 		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitNames:   ElementsPerChunk = 0x{:X}\n", (uint32_t)L->ElementsPerChunk);

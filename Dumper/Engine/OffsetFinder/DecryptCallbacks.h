@@ -160,8 +160,6 @@ struct FDecryptCallbacks
 	/// @brief Hooks for a legacy indirect name array.
 	struct FNameArrayCallbacks
 	{
-		/// @brief Decrypts the chunk pointer array base.
-		FDecryptFn<uintptr_t> Chunks = DecryptIdentity<uintptr_t>;
 		/// @brief Decrypts the live name count.
 		FDecryptFn<int32> NumElements = DecryptIdentity<int32>;
 
@@ -176,8 +174,6 @@ struct FDecryptCallbacks
 	/// @brief Hooks for an FNamePool.
 	struct FNamePoolCallbacks
 	{
-		/// @brief Decrypts the block pointer array base.
-		FDecryptFn<uintptr_t> Blocks = DecryptIdentity<uintptr_t>;
 		/// @brief Decrypts the highest allocated block index.
 		FDecryptFn<int32> MaxChunkIndex = DecryptIdentity<int32>;
 		/// @brief Decrypts the write cursor within the current block.

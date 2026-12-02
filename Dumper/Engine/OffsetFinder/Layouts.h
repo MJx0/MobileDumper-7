@@ -126,6 +126,9 @@ struct FNamePoolLayout : public INamesLayout
 		/// extractor replaced it. Mirrors GetLength as plain data so the generated SDK can
 		/// express it in source, which a std::function cannot be.
 		int32 LengthShift;
+		/// @brief Mask GetLength applies after the shift. Optional: -1 when unmasked, or a
+		/// custom extractor replaced GetLength. Mirrors GetLength as plain data, like LengthShift.
+		int32 LengthMask;
 		/// @brief Mask GetIsWide tests in the header. Optional: -1 when a custom predicate
 		/// replaced it.
 		int32 WideMask;
@@ -139,7 +142,7 @@ struct FNamePoolLayout : public INamesLayout
 	      MaxChunkIndex(-1),
 	      ByteCursor(-1),
 	      Blocks(-1),
-	      FNameEntry({-1, -1, -1, nullptr, nullptr, -1, 0x1})
+	      FNameEntry({-1, -1, -1, nullptr, nullptr, -1, -1, 0x1})
 	{
 	}
 
@@ -446,6 +449,9 @@ namespace LayoutDetection
 	inline constexpr int32 kPoolStrides[3] = {1, 2, 4};
 	/// @brief Conventional wide-name mask; validated before use.
 	inline constexpr int32 kDefaultNameWideMask = 0x1;
+	/// @brief Conventional 10-bit length-field mask (NAME_SIZE-derived); common enough across
+	/// UE games to try generically, alongside the unmasked shift, before a profile override.
+	inline constexpr int32 kDefaultPoolLengthMask = 0x3FF;
 
 	// ---- Names: FNamePool BlocksBit ----
 

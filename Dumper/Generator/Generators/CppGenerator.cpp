@@ -6829,7 +6829,9 @@ std::string InSDKUtils::DecodeNameString(const void* Data, int32 NumChars, int32
 		   the entry is a packed record whose header carries both the length and the wide flag. */
 		const std::string LengthExpr = NameLayout->FNameEntry.LengthShift == -1
 		                                   ? "0 /* this game uses a custom length extractor: supply it here */"
-		                                   : fmt::format("Entry->Header >> 0x{:X}", NameLayout->FNameEntry.LengthShift);
+		                                   : (NameLayout->FNameEntry.LengthMask == -1
+		                                          ? fmt::format("Entry->Header >> 0x{:X}", NameLayout->FNameEntry.LengthShift)
+		                                          : fmt::format("(Entry->Header >> 0x{:X}) & 0x{:X}", NameLayout->FNameEntry.LengthShift, NameLayout->FNameEntry.LengthMask));
 
 		const std::string WideTest = NameLayout->FNameEntry.WideMask == -1
 		                                 ? "false /* this game uses a custom wide-name predicate: supply it here */"

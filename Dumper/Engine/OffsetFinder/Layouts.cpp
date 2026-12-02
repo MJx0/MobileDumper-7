@@ -365,11 +365,12 @@ namespace LayoutDetection
 			if (Readable <= 0)
 				return {};
 
-			std::string Str = MD7::Globals::GMemory->ReadUTF8(StringAddr, Readable);
+			// Decrypt must run before ReadUTF8's own NUL-truncation: ciphertext is as likely as
+			// not to contain a 0x00 byte before the real end of the name, which would otherwise
+			// truncate it short of NameLen on the still-encrypted bytes.
+			std::string Str = MD7::Globals::GMemory->ReadUTF8(StringAddr, Readable, MD7::Globals::GDecryptCallbacks.String.UTF8);
 			if (Str.empty())
 				return {};
-
-			MD7::Globals::GDecryptCallbacks.String.UTF8(Str.data(), static_cast<int32>(Str.length()));
 
 			return Str;
 		}
@@ -1340,6 +1341,7 @@ namespace LayoutDetection
 						Candidate.FNameEntry.GetLength   = OverrideGetLength;
 						Candidate.FNameEntry.GetIsWide   = OverrideGetIsWide ? OverrideGetIsWide : DefaultGetIsWide;
 						Candidate.FNameEntry.LengthShift = -1;
+						Candidate.FNameEntry.LengthMask  = -1;
 						Candidate.FNameEntry.WideMask    = OverrideGetIsWide ? -1 : kDefaultNameWideMask;
 
 						const int32 Walk = WalkPoolEntries(BlockStart, Candidate, nullptr);
@@ -1355,27 +1357,55 @@ namespace LayoutDetection
 				{
 					for (int32 Shift = 0; Shift < kMaxLengthShiftCount; Shift++)
 					{
-						if ((RawHeader >> Shift) != kNoneStrLen)
-							continue;
-
-						for (int32 Stride : kPoolStrides)
+						// Plain shift, no mask.
+						if ((RawHeader >> Shift) == kNoneStrLen)
 						{
-							FNamePoolLayout Candidate      = *Out;
-							Candidate.FNameEntry.Header    = HeaderOffset;
-							Candidate.FNameEntry.String    = StringOffset;
-							Candidate.FNameEntry.Stride    = Stride;
-							Candidate.FNameEntry.GetLength = [Shift](uint16 H) -> int32
-							{ return H >> Shift; };
-							Candidate.FNameEntry.GetIsWide   = OverrideGetIsWide ? OverrideGetIsWide : DefaultGetIsWide;
-							Candidate.FNameEntry.LengthShift = Shift;
-							Candidate.FNameEntry.WideMask    = OverrideGetIsWide ? -1 : kDefaultNameWideMask;
-
-							const int32 Walk = WalkPoolEntries(BlockStart, Candidate, nullptr);
-							if (Walk > BestWalk)
+							for (int32 Stride : kPoolStrides)
 							{
-								BestWalk = Walk;
-								Best     = Candidate;
-								bFound   = true;
+								FNamePoolLayout Candidate      = *Out;
+								Candidate.FNameEntry.Header    = HeaderOffset;
+								Candidate.FNameEntry.String    = StringOffset;
+								Candidate.FNameEntry.Stride    = Stride;
+								Candidate.FNameEntry.GetLength = [Shift](uint16 H) -> int32
+								{ return H >> Shift; };
+								Candidate.FNameEntry.GetIsWide   = OverrideGetIsWide ? OverrideGetIsWide : DefaultGetIsWide;
+								Candidate.FNameEntry.LengthShift = Shift;
+								Candidate.FNameEntry.LengthMask  = -1;
+								Candidate.FNameEntry.WideMask    = OverrideGetIsWide ? -1 : kDefaultNameWideMask;
+
+								const int32 Walk = WalkPoolEntries(BlockStart, Candidate, nullptr);
+								if (Walk > BestWalk)
+								{
+									BestWalk = Walk;
+									Best     = Candidate;
+									bFound   = true;
+								}
+							}
+						}
+
+						// Masked variant: catches a 10-bit length field with flag bits packed above it.
+						if (((RawHeader >> Shift) & kDefaultPoolLengthMask) == kNoneStrLen)
+						{
+							for (int32 Stride : kPoolStrides)
+							{
+								FNamePoolLayout Candidate      = *Out;
+								Candidate.FNameEntry.Header    = HeaderOffset;
+								Candidate.FNameEntry.String    = StringOffset;
+								Candidate.FNameEntry.Stride    = Stride;
+								Candidate.FNameEntry.GetLength = [Shift](uint16 H) -> int32
+								{ return (H >> Shift) & kDefaultPoolLengthMask; };
+								Candidate.FNameEntry.GetIsWide   = OverrideGetIsWide ? OverrideGetIsWide : DefaultGetIsWide;
+								Candidate.FNameEntry.LengthShift = Shift;
+								Candidate.FNameEntry.LengthMask  = kDefaultPoolLengthMask;
+								Candidate.FNameEntry.WideMask    = OverrideGetIsWide ? -1 : kDefaultNameWideMask;
+
+								const int32 Walk = WalkPoolEntries(BlockStart, Candidate, nullptr);
+								if (Walk > BestWalk)
+								{
+									BestWalk = Walk;
+									Best     = Candidate;
+									bFound   = true;
+								}
 							}
 						}
 					}
@@ -1632,8 +1662,7 @@ namespace LayoutDetection
 			{
 				const uintptr_t BlockSlot = Root + Run.Offset;
 
-				uintptr_t FirstBlock = MD7::Globals::GDecryptCallbacks.NamePool.Blocks({.Address = BlockSlot, .RawValue = PeekPtr(Header, static_cast<size_t>(Run.Offset))});
-				FirstBlock           = MD7::Globals::GDecryptCallbacks.NameStorage.Chunk({.Address = BlockSlot, .Index = 0, .RawValue = FirstBlock});
+				const uintptr_t FirstBlock = MD7::Globals::GDecryptCallbacks.NameStorage.Chunk({.Address = BlockSlot, .Index = 0, .RawValue = PeekPtr(Header, static_cast<size_t>(Run.Offset))});
 
 				// Entry 0 of the block gets its own, separate entry decryption for this
 				// probe; DiscoverPoolEntryLayout/WalkPoolEntries redo it internally when
@@ -2617,13 +2646,11 @@ namespace LayoutDetection
 			const FNamePoolLayout& L = *static_cast<const FNamePoolLayout*>(Layout);
 
 			uintptr_t FirstBlock = 0;
-			if (!SafeReadDecrypted(CandidateAddress + L.Blocks, FirstBlock, MD7::Globals::GDecryptCallbacks.NamePool.Blocks))
+			if (!SafeReadDecrypted(CandidateAddress + L.Blocks, FirstBlock, MD7::Globals::GDecryptCallbacks.NameStorage.Chunk))
 			{
 				Result.Summary = fmt::format("Blocks@+0x{:X} did not yield a readable block", L.Blocks);
 				return Result;
 			}
-
-			FirstBlock = MD7::Globals::GDecryptCallbacks.NameStorage.Chunk({.Address = CandidateAddress + L.Blocks, .Index = 0, .RawValue = FirstBlock});
 
 			if (!IsReadable(FirstBlock))
 			{
@@ -2664,13 +2691,11 @@ namespace LayoutDetection
 			const FNameArrayLayout& L = *static_cast<const FNameArrayLayout*>(Layout);
 
 			uintptr_t FirstChunk = 0;
-			if (!SafeReadDecrypted(CandidateAddress + L.Chunks, FirstChunk, MD7::Globals::GDecryptCallbacks.NameArray.Chunks))
+			if (!SafeReadDecrypted(CandidateAddress + L.Chunks, FirstChunk, MD7::Globals::GDecryptCallbacks.NameStorage.Chunk))
 			{
 				Result.Summary = fmt::format("Chunks@+0x{:X} did not yield a readable chunk", L.Chunks);
 				return Result;
 			}
-
-			FirstChunk = MD7::Globals::GDecryptCallbacks.NameStorage.Chunk({.Address = CandidateAddress + L.Chunks, .Index = 0, .RawValue = FirstChunk});
 
 			if (!IsReadable(FirstChunk))
 			{
