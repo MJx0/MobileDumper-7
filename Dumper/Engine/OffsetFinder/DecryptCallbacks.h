@@ -124,6 +124,19 @@ struct FDecryptCallbacks
 		FDecryptFn<uintptr_t> Outer = DecryptIdentity<uintptr_t>;
 	} UObject;
 
+	/// @brief Hooks for FProperty/UProperty fields.
+	struct FPropertyCallbacks
+	{
+		/// @brief Decrypts a property's array dimension (element count).
+		FDecryptFn<int32> ArrayDim = DecryptIdentity<int32>;
+		/// @brief Decrypts a property's element size, in bytes.
+		FDecryptFn<int32> ElementSize = DecryptIdentity<int32>;
+		/// @brief Decrypts a property's flags bitmask.
+		FDecryptFn<EPropertyFlags> PropertyFlags = DecryptIdentity<EPropertyFlags>;
+		/// @brief Decrypts a property's container-relative byte offset.
+		FDecryptFn<int32> Offset_Internal = DecryptIdentity<int32>;
+	} Property;
+
 	/// @brief Hooks for name container addresses, shared by the legacy array and the pool.
 	struct FNameStorageCallbacks
 	{

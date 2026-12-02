@@ -1497,7 +1497,7 @@ bool FInGenOffsets::Init_Property_ElementSize()
 	Infos.push_back({Guid.FindMember("C").GetAddress(), 0x04});
 	Infos.push_back({Guid.FindMember("D").GetAddress(), 0x04});
 
-	this->Property.ElementSize = OffsetFinder::FindOffset(Infos, OffsetFinder::DefaultUObjectSize, OffsetFinder::DefaultMaxOffsetScan);
+	this->Property.ElementSize = OffsetFinder::FindOffset(Infos, OffsetFinder::DefaultUObjectSize, OffsetFinder::DefaultMaxOffsetScan, MD7::Globals::GDecryptCallbacks.Property.ElementSize);
 	return this->Property.ElementSize != OffsetFinder::OffsetNotFound;
 }
 
@@ -1529,7 +1529,7 @@ bool FInGenOffsets::Init_Property_ArrayDim()
 	const int32_t MinOffset = InternalSettings::bUseFProperty ? FFieldMax + 4 : this->UField.Next + sizeof(void*);
 	const int32_t MaxOffset = this->Property.ElementSize + 0x10;
 
-	this->Property.ArrayDim = OffsetFinder::FindOffset(Infos, MinOffset, MaxOffset);
+	this->Property.ArrayDim = OffsetFinder::FindOffset(Infos, MinOffset, MaxOffset, MD7::Globals::GDecryptCallbacks.Property.ArrayDim);
 	return this->Property.ArrayDim != OffsetFinder::OffsetNotFound;
 }
 
@@ -1570,7 +1570,7 @@ bool FInGenOffsets::Init_Property_PropertyFlags()
 		Infos[0].second = GuidFlags | Variant;
 		Infos[1].second = ColorFlags | Variant;
 
-		const int FlagsOffset = OffsetFinder::FindOffset(Infos, OffsetFinder::DefaultUObjectSize, OffsetFinder::DefaultMaxOffsetScan);
+		const int FlagsOffset = OffsetFinder::FindOffset(Infos, OffsetFinder::DefaultUObjectSize, OffsetFinder::DefaultMaxOffsetScan, MD7::Globals::GDecryptCallbacks.Property.PropertyFlags);
 
 		if (FlagsOffset != OffsetFinder::OffsetNotFound)
 		{
@@ -1599,7 +1599,7 @@ bool FInGenOffsets::Init_Property_OffsetInternal()
 	if (Infos[2].first == nullptr) [[unlikely]]
 		Infos[2].first = Color.FindMember("r").GetAddress();
 
-	this->Property.Offset_Internal = OffsetFinder::FindOffset(Infos, OffsetFinder::DefaultUObjectSize, OffsetFinder::DefaultMaxOffsetScan);
+	this->Property.Offset_Internal = OffsetFinder::FindOffset(Infos, OffsetFinder::DefaultUObjectSize, OffsetFinder::DefaultMaxOffsetScan, MD7::Globals::GDecryptCallbacks.Property.Offset_Internal);
 	return this->Property.Offset_Internal != OffsetFinder::OffsetNotFound;
 }
 
@@ -2094,7 +2094,6 @@ void FInSDKOffsets::InitDatatableRowMapOffset()
 
 void FInSDKOffsets::InitUEngineAndUWorld()
 {
-	// Forced-off settings mean the SDK will never read this offset, so there's no point detecting it.
 	std::vector<std::string> ClassNames;
 	if (!MD7::Globals::GSettings.CppGenerator.bForceNoGEngineInSDK)
 		ClassNames.push_back("Engine");

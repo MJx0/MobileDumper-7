@@ -953,25 +953,27 @@ FName UEProperty::GetFName() const
 
 int32 UEProperty::GetArrayDim() const
 {
-	if (InternalSettings::bUseUint8ArrayDim)
-		return MD7::Globals::GMemory->Read<uint8>(reinterpret_cast<uintptr_t>(Base) + MD7::Globals::GOffsets.Property.ArrayDim);
-
-	return MD7::Globals::GMemory->Read<int32>(reinterpret_cast<uintptr_t>(Base) + MD7::Globals::GOffsets.Property.ArrayDim);
+	const uintptr_t Addr = reinterpret_cast<uintptr_t>(Base) + MD7::Globals::GOffsets.Property.ArrayDim;
+	const int32 RawValue = InternalSettings::bUseUint8ArrayDim ? MD7::Globals::GMemory->Read<uint8>(Addr) : MD7::Globals::GMemory->Read<int32>(Addr);
+	return MD7::Globals::GDecryptCallbacks.Property.ArrayDim({.Address = Addr, .RawValue = RawValue});
 }
 
 int32 UEProperty::GetSize() const
 {
-	return MD7::Globals::GMemory->Read<int32>(reinterpret_cast<uintptr_t>(Base) + MD7::Globals::GOffsets.Property.ElementSize);
+	const uintptr_t Addr = reinterpret_cast<uintptr_t>(Base) + MD7::Globals::GOffsets.Property.ElementSize;
+	return MD7::Globals::GDecryptCallbacks.Property.ElementSize({.Address = Addr, .RawValue = MD7::Globals::GMemory->Read<int32>(Addr)});
 }
 
 int32 UEProperty::GetOffset() const
 {
-	return MD7::Globals::GMemory->Read<int32>(reinterpret_cast<uintptr_t>(Base) + MD7::Globals::GOffsets.Property.Offset_Internal);
+	const uintptr_t Addr = reinterpret_cast<uintptr_t>(Base) + MD7::Globals::GOffsets.Property.Offset_Internal;
+	return MD7::Globals::GDecryptCallbacks.Property.Offset_Internal({.Address = Addr, .RawValue = MD7::Globals::GMemory->Read<int32>(Addr)});
 }
 
 EPropertyFlags UEProperty::GetPropertyFlags() const
 {
-	return MD7::Globals::GMemory->Read<EPropertyFlags>(reinterpret_cast<uintptr_t>(Base) + MD7::Globals::GOffsets.Property.PropertyFlags);
+	const uintptr_t Addr = reinterpret_cast<uintptr_t>(Base) + MD7::Globals::GOffsets.Property.PropertyFlags;
+	return MD7::Globals::GDecryptCallbacks.Property.PropertyFlags({.Address = Addr, .RawValue = MD7::Globals::GMemory->Read<EPropertyFlags>(Addr)});
 }
 
 bool UEProperty::HasPropertyFlags(EPropertyFlags PropertyFlag) const
