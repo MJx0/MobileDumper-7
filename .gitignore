@@ -12,6 +12,7 @@ AndKittyInjector
 
 SDKTest/
 Tests/
+sweep-output/
 
 __pycache__/
 examples/
