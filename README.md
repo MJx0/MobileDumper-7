@@ -165,6 +165,7 @@ the game actually encrypts.
 | `Statics` | `GObjects`, `GNames` — the global pointers; `GEngine`, `GWorld` — candidate slot values during the static-offset fallback scan |
 | `FName` | `CompIdx`, `Number` |
 | `UObject` | `Flags`, `Index`, `Class`, `Outer` |
+| `UProperty`/`FProperty` | `ArrayDim`, `ElementSize`, `PropertyFlags`, `Offset_Internal` |
 | `NameStorage` | `Chunk`, `Entry` — chunk/block and name entry addresses, shared by both name layouts |
 | `String` | `UTF8`, `UTF16`, `UTF32` — the name characters |
 | `NameArray` | `NumElements`, `FNameEntry.Index` |
