@@ -214,6 +214,8 @@ struct FDecryptCallbacks
 	{
 		/// @brief Decrypts the pointer to the chunk pointer table.
 		FDecryptFn<uintptr_t> Objects = DecryptIdentity<uintptr_t>;
+		/// @brief Decrypts a chunk address, indexed by its slot in the chunk pointer table.
+		FDecryptIndexedFn<uintptr_t> Chunk = DecryptIndexedIdentity<uintptr_t>;
 		/// @brief Decrypts the live object count.
 		FDecryptFn<int32> NumElements = DecryptIdentity<int32>;
 		/// @brief Decrypts the total capacity across all chunks.

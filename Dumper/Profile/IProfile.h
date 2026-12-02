@@ -230,7 +230,8 @@ public:
 		const int32 InChunkIdx              = Index % L->ElementsPerChunk;
 		const uintptr_t ObjectsAddr         = ObjectsPtr + L->Objects;
 		uintptr_t ChunksBase                = MD7::Globals::GDecryptCallbacks.ChunkedObjects.Objects({.Address = ObjectsAddr, .RawValue = MD7::Globals::GMemory->Read<uintptr_t>(ObjectsAddr)});
-		uintptr_t ChunkAddr                 = MD7::Globals::GMemory->Read<uintptr_t>(ChunksBase + ChunkIndex * sizeof(void*));
+		const uintptr_t ChunkSlot           = ChunksBase + ChunkIndex * sizeof(void*);
+		uintptr_t ChunkAddr                 = MD7::Globals::GDecryptCallbacks.ChunkedObjects.Chunk({.Address = ChunkSlot, .Index = ChunkIndex, .RawValue = MD7::Globals::GMemory->Read<uintptr_t>(ChunkSlot)});
 		uintptr_t ItemAddr                  = ChunkAddr + InChunkIdx * L->FUObjectItem.Size;
 
 		const uintptr_t ObjectAddr = ItemAddr + L->FUObjectItem.Object;

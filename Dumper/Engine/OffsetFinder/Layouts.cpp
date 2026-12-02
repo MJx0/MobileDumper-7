@@ -438,8 +438,14 @@ namespace LayoutDetection
 			const int32 ChunkIndex   = Index / ElementsPerChunk;
 			const int32 IndexInChunk = Index % ElementsPerChunk;
 
+			const uintptr_t ChunkSlot = ChunksBase + static_cast<uintptr_t>(ChunkIndex) * kPtrSize;
+
 			uintptr_t ChunkAddr = 0;
-			if (!SafeRead(ChunksBase + static_cast<uintptr_t>(ChunkIndex) * kPtrSize, ChunkAddr) || !IsReadable(ChunkAddr))
+			if (!SafeRead(ChunkSlot, ChunkAddr))
+				return 0;
+
+			ChunkAddr = MD7::Globals::GDecryptCallbacks.ChunkedObjects.Chunk({.Address = ChunkSlot, .Index = ChunkIndex, .RawValue = ChunkAddr});
+			if (!IsReadable(ChunkAddr))
 				return 0;
 
 			return ChunkAddr + static_cast<uintptr_t>(IndexInChunk) * static_cast<uintptr_t>(ItemSize);
@@ -525,10 +531,18 @@ namespace LayoutDetection
 			if (!Out || !ReadBlock(FirstItemBase, Block, static_cast<size_t>(kItemReadSize)))
 				return false;
 
+			// Decrypted first: an encrypted Object field's raw bytes never look like a
+			// pointer, so a candidate offset would never be considered without this.
+			auto DecryptedObjectAt = [&](int32 Offset) -> uintptr_t
+			{
+				const uintptr_t Raw = PeekPtr(Block, static_cast<size_t>(Offset));
+				return Out->DecryptObject ? Out->DecryptObject({.Address = FirstItemBase + Offset, .RawValue = Raw}) : Raw;
+			};
+
 			std::vector<int32> ObjectOffsets;
 			for (int32 Offset = 0; Offset + kPtrSize <= kMaxObjectSlotScan; Offset += sizeof(int32))
 			{
-				if (IsLikelyUObject(PeekPtr(Block, static_cast<size_t>(Offset))))
+				if (IsLikelyUObject(DecryptedObjectAt(Offset)))
 					ObjectOffsets.push_back(Offset);
 			}
 
@@ -544,7 +558,7 @@ namespace LayoutDetection
 					if (NextSlot + kPtrSize > kItemReadSize)
 						break;
 
-					if (!IsLikelyUObject(PeekPtr(Block, static_cast<size_t>(NextSlot))))
+					if (!IsLikelyUObject(DecryptedObjectAt(NextSlot)))
 						continue;
 
 					FItemLayout Candidate;
@@ -704,7 +718,10 @@ namespace LayoutDetection
 			if (ChunkCount >= 2)
 			{
 				uintptr_t SecondChunk = 0;
-				if (SafeRead(ChunksBase + kPtrSize, SecondChunk) && IsReadable(SecondChunk))
+				if (SafeRead(ChunksBase + kPtrSize, SecondChunk))
+					SecondChunk = MD7::Globals::GDecryptCallbacks.ChunkedObjects.Chunk({.Address = ChunksBase + kPtrSize, .Index = 1, .RawValue = SecondChunk});
+
+				if (IsReadable(SecondChunk))
 				{
 					const uintptr_t FirstObject = ReadObjectAt(SecondChunk, Item);
 
@@ -758,9 +775,8 @@ namespace LayoutDetection
 			return kDefaultElementsPerChunk;
 		}
 
-		// DecryptChunkFn is only ever supplied by the names call site: chunk pointers are
-		// never encrypted for MD7::Globals::GObjects, and passing nullptr here (the objects call site)
-		// keeps this identical to a plain readability probe.
+		// DecryptChunkFn defaults to empty, which keeps this identical to a plain readability
+		// probe for any profile that doesn't encrypt its chunk pointers.
 		int32 CountReadableChunkPointers(uintptr_t ChunksBase, const FDecryptIndexedFn<uintptr_t>& DecryptChunkFn = {})
 		{
 			int32 Count = 0;
@@ -946,7 +962,7 @@ namespace LayoutDetection
 			{
 				const uintptr_t ChunksBase = MD7::Globals::GDecryptCallbacks.ChunkedObjects.Objects({.Address = Root + ObjectsOffset, .RawValue = PeekPtr(Header, static_cast<size_t>(ObjectsOffset))});
 
-				const int32 ChunkCount = CountReadableChunkPointers(ChunksBase);
+				const int32 ChunkCount = CountReadableChunkPointers(ChunksBase, MD7::Globals::GDecryptCallbacks.ChunkedObjects.Chunk);
 				if (ChunkCount < kMinChunkPtrRun)
 				{
 					Reject(Details, fmt::format("Chunked: Objects@+0x{:X} -> 0x{:X}, only {} readable chunk pointers", ObjectsOffset, ChunksBase, ChunkCount));
@@ -954,7 +970,11 @@ namespace LayoutDetection
 				}
 
 				uintptr_t FirstChunk = 0;
-				if (!SafeRead(ChunksBase, FirstChunk) || !IsReadable(FirstChunk))
+				if (!SafeRead(ChunksBase, FirstChunk))
+					continue;
+
+				FirstChunk = MD7::Globals::GDecryptCallbacks.ChunkedObjects.Chunk({.Address = ChunksBase, .Index = 0, .RawValue = FirstChunk});
+				if (!IsReadable(FirstChunk))
 					continue;
 
 				// Stride is recovered from chunk 0, where indices are still chunk-local.
@@ -2504,7 +2524,7 @@ namespace LayoutDetection
 			AddrFn                       = [ChunksBase, ElementsPerChunk](int32 Index, int32 ItemSize) -> uintptr_t
 			{ return GetChunkedItemAddr(ChunksBase, ElementsPerChunk, ItemSize, Index); };
 
-			ChunkedCapIndex = CountReadableChunkPointers(ChunksBase) * ElementsPerChunk;
+			ChunkedCapIndex = CountReadableChunkPointers(ChunksBase, MD7::Globals::GDecryptCallbacks.ChunkedObjects.Chunk) * ElementsPerChunk;
 
 			Result.Details.push_back(fmt::format("Applied FChunkedFixedUObjectArray: Objects@+0x{:X} -> 0x{:X}, NumElements@+0x{:X}={}, EPC=0x{:X}, Item(+0x{:X}, stride 0x{:X})",
 			                                     L.Objects,

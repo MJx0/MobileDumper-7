@@ -6393,6 +6393,7 @@ namespace InSDKUtils
 	uintptr_t DecryptGWorld(uintptr_t WorldPtr);
 	uintptr_t DecryptFNameChunk(uintptr_t ChunkAddr, int32 ChunkIndex);
 	uintptr_t DecryptFNameEntry(uintptr_t EntryAddr, int32 EntryIndex);
+	uintptr_t DecryptObjectsChunk(uintptr_t ChunkAddr, int32 ChunkIndex);
 	UObject* DecryptFObjectItemEntry(UObject* Object);
 	void DecryptFNameUTF8(char* Data, int32 Len);
 	void DecryptFNameUTF16(char16_t* Data, int32 Len);
@@ -6619,6 +6620,12 @@ std::string InSDKUtils::DecodeNameString(const void* Data, int32 NumChars, int32
 
 	BasicCpp << "\n";
 
+	BasicCpp << fmt::format(R"(uintptr_t DecryptionUtils::DecryptObjectsChunk(uintptr_t ChunkAddr, int32 ChunkIndex)
+{})",
+	                        CppDecryptSettings.DecryptObjectsChunkFuncBody.empty() ? "{\n\treturn ChunkAddr;\n}\n" : CppDecryptSettings.DecryptObjectsChunkFuncBody);
+
+	BasicCpp << "\n";
+
 	BasicCpp << fmt::format(R"(UObject* DecryptionUtils::DecryptFObjectItemEntry(UObject* Object)
 {})",
 	                        CppDecryptSettings.DecryptFObjectItemEntryFuncBody.empty() ? "{\n\treturn Object;\n}\n" : CppDecryptSettings.DecryptFObjectItemEntryFuncBody);
@@ -6698,7 +6705,10 @@ std::string InSDKUtils::DecodeNameString(const void* Data, int32 NumChars, int32
 	if (!Chunks)
 		return nullptr;
 
-	FUObjectItem* Chunk = Chunks[Index / TUObjectArray::ElementsPerChunk];
+	const int32 ChunkIndex = Index / TUObjectArray::ElementsPerChunk;
+
+	FUObjectItem* Chunk = reinterpret_cast<FUObjectItem*>(
+	    DecryptionUtils::DecryptObjectsChunk(reinterpret_cast<uintptr_t>(Chunks[ChunkIndex]), ChunkIndex));
 
 	if (!Chunk)
 		return nullptr;

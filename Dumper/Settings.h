@@ -168,6 +168,10 @@ struct FSettings
 			/// Empty emits a default that returns the address unchanged.
 			std::string DecryptFNameEntryFuncBody = "";
 
+			/// Override body for @c DecryptionUtils::DecryptObjectsChunk(uintptr_t, int32).
+			/// Empty emits a default that returns the address unchanged.
+			std::string DecryptObjectsChunkFuncBody = "";
+
 			/// Override body for @c DecryptionUtils::DecryptFObjectItemEntry(UObject*).
 			/// Empty emits a default that returns the pointer unchanged.
 			std::string DecryptFObjectItemEntryFuncBody = "";
