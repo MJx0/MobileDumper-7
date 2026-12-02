@@ -167,10 +167,10 @@ the game actually encrypts.
 | `UObject` | `Flags`, `Index`, `Class`, `Outer` |
 | `NameStorage` | `Chunk`, `Entry` — chunk/block and name entry addresses, shared by both name layouts |
 | `String` | `UTF8`, `UTF16`, `UTF32` — the name characters |
-| `NameArray` | `Chunks`, `NumElements`, `FNameEntry.Index` |
-| `NamePool` | `Blocks`, `MaxChunkIndex`, `ByteCursor`, `FNameEntry.Header` |
+| `NameArray` | `NumElements`, `FNameEntry.Index` |
+| `NamePool` | `MaxChunkIndex`, `ByteCursor`, `FNameEntry.Header` |
 | `FixedObjects` | `Objects`, `NumObjects`, `MaxObjects`, `FUObjectItem.Object` |
-| `ChunkedObjects` | `Objects`, `NumElements`, `MaxElements`, `MaxChunks`, `NumChunks`, `FUObjectItem.Object` |
+| `ChunkedObjects` | `Objects`, `Chunk`, `NumElements`, `MaxElements`, `MaxChunks`, `NumChunks`, `FUObjectItem.Object` |
 
 A FDecryptCallbacks hook can decrypt one value, one array entry, or a block of name characters.
 
