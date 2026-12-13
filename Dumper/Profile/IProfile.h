@@ -215,27 +215,43 @@ public:
 		if (ObjectsPtr == 0 || !Layout || Index < 0 || Index > ObjectArray::Num())
 			return 0;
 
+		const uintptr_t ItemAddr = GetObjectItemAddress(ObjectsPtr, *Layout, Index);
+
 		if (Layout->GetType() == EObjectsType::Array)
 		{
-			const FFixedUObjectArrayLayout* L = static_cast<const FFixedUObjectArrayLayout*>(Layout.get());
-			const uintptr_t ObjectsAddr       = ObjectsPtr + L->Objects;
-			uintptr_t BaseAddr                = MD7::Globals::GDecryptCallbacks.FixedObjects.Objects({.Address = ObjectsAddr, .RawValue = MD7::Globals::GMemory->Read<uintptr_t>(ObjectsAddr)});
-			uintptr_t ItemAddr                = BaseAddr + Index * L->FUObjectItem.Size;
-			const uintptr_t ObjectAddr        = ItemAddr + L->FUObjectItem.Object;
+			const uintptr_t ObjectAddr = ItemAddr + static_cast<const FFixedUObjectArrayLayout*>(Layout.get())->FUObjectItem.Object;
 			return MD7::Globals::GDecryptCallbacks.FixedObjects.FUObjectItem.Object({.Address = ObjectAddr, .RawValue = MD7::Globals::GMemory->Read<uintptr_t>(ObjectAddr)});
 		}
 
-		const FChunkedUObjectArrayLayout* L = static_cast<const FChunkedUObjectArrayLayout*>(Layout.get());
-		const int32 ChunkIndex              = Index / L->ElementsPerChunk;
-		const int32 InChunkIdx              = Index % L->ElementsPerChunk;
-		const uintptr_t ObjectsAddr         = ObjectsPtr + L->Objects;
-		uintptr_t ChunksBase                = MD7::Globals::GDecryptCallbacks.ChunkedObjects.Objects({.Address = ObjectsAddr, .RawValue = MD7::Globals::GMemory->Read<uintptr_t>(ObjectsAddr)});
-		const uintptr_t ChunkSlot           = ChunksBase + ChunkIndex * sizeof(void*);
-		uintptr_t ChunkAddr                 = MD7::Globals::GDecryptCallbacks.ChunkedObjects.Chunk({.Address = ChunkSlot, .Index = ChunkIndex, .RawValue = MD7::Globals::GMemory->Read<uintptr_t>(ChunkSlot)});
-		uintptr_t ItemAddr                  = ChunkAddr + InChunkIdx * L->FUObjectItem.Size;
-
-		const uintptr_t ObjectAddr = ItemAddr + L->FUObjectItem.Object;
+		const uintptr_t ObjectAddr = ItemAddr + static_cast<const FChunkedUObjectArrayLayout*>(Layout.get())->FUObjectItem.Object;
 		return MD7::Globals::GDecryptCallbacks.ChunkedObjects.FUObjectItem.Object({.Address = ObjectAddr, .RawValue = MD7::Globals::GMemory->Read<uintptr_t>(ObjectAddr)});
+	}
+
+	/**
+	 * @brief Address of the FUObjectItem at @p Index, with the array and chunk pointers decrypted.
+	 * @param[in] ObjectsPtr MD7::Globals::GObjects address.
+	 * @param[in] Layout MD7::Globals::GObjects layout.
+	 * @param[in] Index Object index; not range-checked.
+	 * @return Item address.
+	 */
+	static uintptr_t GetObjectItemAddress(uintptr_t ObjectsPtr, const IObjectsLayout& Layout, int32 Index)
+	{
+		if (Layout.GetType() == EObjectsType::Array)
+		{
+			const FFixedUObjectArrayLayout& L = static_cast<const FFixedUObjectArrayLayout&>(Layout);
+			const uintptr_t ObjectsAddr       = ObjectsPtr + L.Objects;
+			const uintptr_t BaseAddr          = MD7::Globals::GDecryptCallbacks.FixedObjects.Objects({.Address = ObjectsAddr, .RawValue = MD7::Globals::GMemory->Read<uintptr_t>(ObjectsAddr)});
+			return BaseAddr + static_cast<uintptr_t>(Index) * L.FUObjectItem.Size;
+		}
+
+		const FChunkedUObjectArrayLayout& L = static_cast<const FChunkedUObjectArrayLayout&>(Layout);
+		const int32 ChunkIndex              = Index / L.ElementsPerChunk;
+		const int32 InChunkIdx              = Index % L.ElementsPerChunk;
+		const uintptr_t ObjectsAddr         = ObjectsPtr + L.Objects;
+		const uintptr_t ChunksBase          = MD7::Globals::GDecryptCallbacks.ChunkedObjects.Objects({.Address = ObjectsAddr, .RawValue = MD7::Globals::GMemory->Read<uintptr_t>(ObjectsAddr)});
+		const uintptr_t ChunkSlot           = ChunksBase + ChunkIndex * sizeof(void*);
+		const uintptr_t ChunkAddr           = MD7::Globals::GDecryptCallbacks.ChunkedObjects.Chunk({.Address = ChunkSlot, .Index = ChunkIndex, .RawValue = MD7::Globals::GMemory->Read<uintptr_t>(ChunkSlot)});
+		return ChunkAddr + static_cast<uintptr_t>(InChunkIdx) * L.FUObjectItem.Size;
 	}
 
 	/**
@@ -267,7 +283,7 @@ public:
 			uintptr_t NameEntry       = MD7::Globals::GMemory->Read<uintptr_t>(EntrySlot);
 			NameEntry                 = MD7::Globals::GDecryptCallbacks.NameStorage.Entry({.Address = EntrySlot, .Index = InChunk, .RawValue = NameEntry});
 
-			if (MD7::Globals::GMemory->IsAddressReadable(NameEntry))
+			if (MD7::Globals::GMemory->IsAddressReadable(NameEntry, 1))
 				return NameEntry;
 		}
 		else
@@ -296,6 +312,29 @@ public:
 	}
 
 	/**
+	 * @brief Resolves a numbered-name redirect entry (FNamePool header length 0) to
+	 * the base entry's comparison index and the raw stored Number. Pool layouts only.
+	 * @param[in] NamesPtr MD7::Globals::GNames pointer.
+	 * @param[in] NamesLayout MD7::Globals::GNames layout.
+	 * @param[in] NameEntry The redirect entry's address.
+	 * @return The base entry's comparison index and the raw stored Number.
+	 */
+	virtual FNumberedNameRedirect ResolveNumberedNameRedirect(uintptr_t NamesPtr, const std::unique_ptr<INamesLayout>& NamesLayout, uintptr_t NameEntry) const
+	{
+		((void)NamesPtr);
+
+		if (!NamesLayout || NamesLayout->GetType() != ENamesType::Pool)
+			return FNumberedNameRedirect{};
+
+		const FNamePoolLayout* Layout = reinterpret_cast<const FNamePoolLayout*>(NamesLayout.get());
+
+		FNumberedNameRedirect Result;
+		Result.BaseIndex = MD7::Globals::GMemory->Read<int32>(NameEntry + Layout->FNameEntry.GetRedirectBaseIndexOffset());
+		Result.Number    = MD7::Globals::GMemory->Read<int32>(NameEntry + Layout->FNameEntry.GetRedirectNumberOffset());
+		return Result;
+	}
+
+	/**
 	 * @brief Gets string of a FNameEntry.
 	 * @param[in] NamesPtr MD7::Globals::GNames pointer.
 	 * @param[in] NamesLayout MD7::Globals::GNames layout.
@@ -304,7 +343,9 @@ public:
 	 */
 	virtual std::wstring GetNameEntryString(uintptr_t NamesPtr, const std::unique_ptr<INamesLayout>& NamesLayout, uintptr_t NameEntry) const
 	{
-		if (!NamesLayout || !MD7::Globals::GMemory->IsAddressReadable(NameEntry))
+		// Readability is checked for exactly the bytes read: an entry or string can end a few bytes
+		// before an unmapped page, where a pointer-sized check would fail a readable name.
+		if (!NamesLayout || !MD7::Globals::GMemory->IsAddressReadable(NameEntry, 1))
 			return std::wstring();
 
 		bool IsWide       = false;
@@ -338,13 +379,12 @@ public:
 
 			if (NameLen == 0)
 			{
-				const int32 EntryIdOffset  = Layout->FNameEntry.String + ((Layout->FNameEntry.String == 6) * 2);
-				const int32 NextEntryIndex = MD7::Globals::GMemory->Read<int32>(NameEntry + EntryIdOffset);
+				const FNumberedNameRedirect Redirect = ResolveNumberedNameRedirect(NamesPtr, NamesLayout, NameEntry);
+				StrNumber                            = Redirect.Number;
 
-				StrNumber = MD7::Globals::GMemory->Read<int32>(NameEntry + EntryIdOffset + sizeof(int32));
-				NameEntry = GetNameEntryByIndex(NamesPtr, NamesLayout, NextEntryIndex);
+				NameEntry = GetNameEntryByIndex(NamesPtr, NamesLayout, Redirect.BaseIndex);
 
-				if (!MD7::Globals::GMemory->IsAddressReadable(NameEntry))
+				if (!MD7::Globals::GMemory->IsAddressReadable(NameEntry, 1))
 					return std::wstring();
 
 				HeaderWithoutNumber = ReadEntryHeader(NameEntry);
@@ -354,9 +394,17 @@ public:
 			IsWide  = Layout->FNameEntry.GetIsWide(HeaderWithoutNumber);
 			StrLen  = NameLen;
 			StrAddr = NameEntry + Layout->FNameEntry.String;
+			StrAddr = MD7::Globals::GDecryptCallbacks.NamePool.FNameEntry.StringAddr({.Address = NameEntry, .RawValue = StrAddr});
 		}
 
-		if (!MD7::Globals::GMemory->IsAddressReadable(StrAddr) || StrLen <= 0 || StrLen > MD7::Globals::GSettings.General.MaxFNameLen || (IsWide && DisableWideNameEntry()))
+		if (StrLen <= 0 || StrLen > MD7::Globals::GSettings.General.MaxFNameLen || (IsWide && DisableWideNameEntry()))
+			return std::wstring();
+
+		// A pool entry knows its length; the array layout reads up to a terminator, so only its first character is certain.
+		const size_t CharSize  = !IsWide ? sizeof(char) : (InternalSettings::bUseChar16String ? sizeof(char16_t) : sizeof(char32_t));
+		const size_t CharCount = NamesLayout->GetType() == ENamesType::Pool ? static_cast<size_t>(StrLen) : 1;
+
+		if (!MD7::Globals::GMemory->IsAddressReadable(StrAddr, CharCount * CharSize))
 			return std::wstring();
 
 		std::wstring Result;

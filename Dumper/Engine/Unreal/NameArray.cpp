@@ -13,7 +13,8 @@
 
 FNameEntry::FNameEntry(uint8* Ptr)
 {
-	Address = !MD7::Globals::GMemory->IsAddressReadable(reinterpret_cast<uintptr_t>(Ptr)) ? nullptr : Ptr;
+	// An entry can end a few bytes before an unmapped page; the reads that follow check their own ranges.
+	Address = !MD7::Globals::GMemory->IsAddressReadable(reinterpret_cast<uintptr_t>(Ptr), 1) ? nullptr : Ptr;
 }
 
 std::wstring FNameEntry::GetWString()

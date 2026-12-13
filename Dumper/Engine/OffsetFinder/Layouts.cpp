@@ -845,7 +845,7 @@ namespace LayoutDetection
 		 */
 		// Returns true when an item stride held across samples, meaning the candidate is
 		// worth dumping even though it was ultimately rejected.
-		bool EnumerateFixedCandidates(uintptr_t Root, const std::vector<uint8_t>& Header, const FOptions& Options, std::vector<FObjectsCandidate>& Out, std::vector<std::string>& Details)
+		bool EnumerateFixedCandidates(uintptr_t Root, const std::vector<uint8_t>& Header, const FObjectsOptions& Options, std::vector<FObjectsCandidate>& Out, std::vector<std::string>& Details)
 		{
 			bool bFoundItems                       = false;
 			const std::vector<int32> PtrCandidates = CollectPointerCandidates(Root, Header, MD7::Globals::GDecryptCallbacks.FixedObjects.Objects);
@@ -947,7 +947,7 @@ namespace LayoutDetection
 		 * ElementsPerChunk is discovered from chunk 1's first object, never assumed.
 		 */
 		/// @copydoc EnumerateFixedCandidates
-		bool EnumerateChunkedCandidates(uintptr_t Root, const std::vector<uint8_t>& Header, const FOptions& Options, std::vector<FObjectsCandidate>& Out, std::vector<std::string>& Details)
+		bool EnumerateChunkedCandidates(uintptr_t Root, const std::vector<uint8_t>& Header, const FObjectsOptions& Options, std::vector<FObjectsCandidate>& Out, std::vector<std::string>& Details)
 		{
 			bool bFoundItems                       = false;
 			const std::vector<int32> PtrCandidates = CollectPointerCandidates(Root, Header, MD7::Globals::GDecryptCallbacks.ChunkedObjects.Objects);
@@ -1209,6 +1209,22 @@ namespace LayoutDetection
 				}
 			}
 
+			// StringAddr is identity by default, so this is a no-op unless overridden.
+			for (int32 Offset = 0; Offset + kNoneStrLen <= kNoneSearchBytes; Offset += 2)
+			{
+				const uintptr_t RawAddr     = BaseAddr + Offset;
+				const uintptr_t ResolvedAddr = MD7::Globals::GDecryptCallbacks.NamePool.FNameEntry.StringAddr({.Address = BaseAddr, .RawValue = RawAddr});
+
+				if (ResolvedAddr == RawAddr)
+					continue;
+
+				if (ReadDecryptedName(ResolvedAddr, kNoneStrLen) == "None")
+				{
+					*OutOffset = Offset;
+					return true;
+				}
+			}
+
 			return false;
 		}
 
@@ -1246,8 +1262,21 @@ namespace LayoutDetection
 				const int32 NameLen = Layout.FNameEntry.GetLength(Header);
 				const bool bIsWide  = Layout.FNameEntry.GetIsWide(Header);
 
+				// Zero length is an outline-number redirect, not end-of-pool, but only
+				// skippable when the layout gives a length-independent byte size.
+				if (NameLen == 0 && Layout.FNameEntry.GetEntryByteSize)
+				{
+					const int32 Stride     = Layout.FNameEntry.Stride;
+					const int32 EntryBytes = Layout.FNameEntry.IsRedirectPadding(EntryAddr, NameLen) ? Stride : Layout.FNameEntry.GetEntryByteSize(Header, 0, false);
+					RunningOffset         += static_cast<uintptr_t>((EntryBytes + Stride - 1) / Stride) * static_cast<uintptr_t>(Stride);
+					continue;
+				}
+
 				if (NameLen < kMinNameLen || NameLen > kMaxNameLen)
 					break;
+
+				uintptr_t StrAddr = EntryAddr + Layout.FNameEntry.String;
+				StrAddr           = MD7::Globals::GDecryptCallbacks.NamePool.FNameEntry.StringAddr({.Address = EntryAddr, .RawValue = StrAddr});
 
 				if (bIsWide)
 				{
@@ -1255,12 +1284,12 @@ namespace LayoutDetection
 					if (i == 0)
 						return 0;
 
-					if (!WideNameDecodes(EntryAddr + Layout.FNameEntry.String, NameLen))
+					if (!WideNameDecodes(StrAddr, NameLen))
 						break;
 				}
 				else
 				{
-					const std::string Name = ReadDecryptedName(EntryAddr + Layout.FNameEntry.String, NameLen);
+					const std::string Name = ReadDecryptedName(StrAddr, NameLen);
 					if (static_cast<int32>(Name.size()) != NameLen || !IsPlausibleNameText(Name))
 						break;
 
@@ -1273,7 +1302,9 @@ namespace LayoutDetection
 
 				Decoded++;
 
-				const int32 EntryBytes  = Layout.FNameEntry.String + NameLen * (bIsWide ? 2 : 1);
+				const int32 EntryBytes  = Layout.FNameEntry.GetEntryByteSize
+				                              ? Layout.FNameEntry.GetEntryByteSize(Header, NameLen, bIsWide)
+				                              : Layout.FNameEntry.String + NameLen * (bIsWide ? 2 : 1);
 				const int32 Stride      = Layout.FNameEntry.Stride;
 				RunningOffset          += static_cast<uintptr_t>((EntryBytes + Stride - 1) / Stride) * static_cast<uintptr_t>(Stride);
 			}
@@ -1292,7 +1323,7 @@ namespace LayoutDetection
 		 * The previous implementation instead required the literal "Byte" immediately after
 		 * "None", which fails on any game that reorders or obfuscates names past index 0.
 		 */
-		bool DiscoverPoolEntryLayout(uintptr_t BlockStart, FNamePoolLayout* Out, int32* OutWalkScore, const std::function<int32(uint16)>& OverrideGetLength = nullptr, const std::function<bool(uint16)>& OverrideGetIsWide = nullptr)
+		bool DiscoverPoolEntryLayout(uintptr_t BlockStart, FNamePoolLayout* Out, int32* OutWalkScore, const std::function<int32(uint16)>& OverrideGetLength = nullptr, const std::function<bool(uint16)>& OverrideGetIsWide = nullptr, const std::function<int32(uint16, int32, bool)>& OverrideGetEntryByteSize = nullptr, std::optional<int32> OverrideStride = std::nullopt)
 		{
 			if (!Out)
 				return false;
@@ -1309,6 +1340,13 @@ namespace LayoutDetection
 				return false;
 
 			const int32 HeaderCandidates[] = {0, StringOffset - 2, StringOffset - 4};
+
+			// A fixed-size entry (OverrideGetEntryByteSize) can tie the walk score across
+			// every stride, since none of them affect a byte size that ignores length - so
+			// a known-correct stride skips the brute-force search instead of risking a tie.
+			const int32 SingleStride[]  = {OverrideStride.value_or(0)};
+			const int32* StrideList     = OverrideStride ? SingleStride : kPoolStrides;
+			const int32 StrideListCount = OverrideStride ? 1 : kPoolStrideCount;
 
 			FNamePoolLayout Best;
 			int32 BestWalk = 0;
@@ -1332,17 +1370,20 @@ namespace LayoutDetection
 					if (OverrideGetLength(RawHeader) != kNoneStrLen)
 						continue;
 
-					for (int32 Stride : kPoolStrides)
+					for (int32 StrideIdx = 0; StrideIdx < StrideListCount; StrideIdx++)
 					{
-						FNamePoolLayout Candidate        = *Out;
-						Candidate.FNameEntry.Header      = HeaderOffset;
-						Candidate.FNameEntry.String      = StringOffset;
-						Candidate.FNameEntry.Stride      = Stride;
-						Candidate.FNameEntry.GetLength   = OverrideGetLength;
-						Candidate.FNameEntry.GetIsWide   = OverrideGetIsWide ? OverrideGetIsWide : DefaultGetIsWide;
-						Candidate.FNameEntry.LengthShift = -1;
-						Candidate.FNameEntry.LengthMask  = -1;
-						Candidate.FNameEntry.WideMask    = OverrideGetIsWide ? -1 : kDefaultNameWideMask;
+						const int32 Stride = StrideList[StrideIdx];
+
+						FNamePoolLayout Candidate              = *Out;
+						Candidate.FNameEntry.Header            = HeaderOffset;
+						Candidate.FNameEntry.String            = StringOffset;
+						Candidate.FNameEntry.Stride            = Stride;
+						Candidate.FNameEntry.GetLength         = OverrideGetLength;
+						Candidate.FNameEntry.GetIsWide         = OverrideGetIsWide ? OverrideGetIsWide : DefaultGetIsWide;
+						Candidate.FNameEntry.LengthShift       = -1;
+						Candidate.FNameEntry.LengthMask        = -1;
+						Candidate.FNameEntry.WideMask          = OverrideGetIsWide ? -1 : kDefaultNameWideMask;
+						Candidate.FNameEntry.GetEntryByteSize  = OverrideGetEntryByteSize;
 
 						const int32 Walk = WalkPoolEntries(BlockStart, Candidate, nullptr);
 						if (Walk > BestWalk)
@@ -1360,18 +1401,20 @@ namespace LayoutDetection
 						// Plain shift, no mask.
 						if ((RawHeader >> Shift) == kNoneStrLen)
 						{
-							for (int32 Stride : kPoolStrides)
+							for (int32 StrideIdx = 0; StrideIdx < StrideListCount; StrideIdx++)
 							{
+								const int32 Stride = StrideList[StrideIdx];
 								FNamePoolLayout Candidate      = *Out;
 								Candidate.FNameEntry.Header    = HeaderOffset;
 								Candidate.FNameEntry.String    = StringOffset;
 								Candidate.FNameEntry.Stride    = Stride;
 								Candidate.FNameEntry.GetLength = [Shift](uint16 H) -> int32
 								{ return H >> Shift; };
-								Candidate.FNameEntry.GetIsWide   = OverrideGetIsWide ? OverrideGetIsWide : DefaultGetIsWide;
-								Candidate.FNameEntry.LengthShift = Shift;
-								Candidate.FNameEntry.LengthMask  = -1;
-								Candidate.FNameEntry.WideMask    = OverrideGetIsWide ? -1 : kDefaultNameWideMask;
+								Candidate.FNameEntry.GetIsWide       = OverrideGetIsWide ? OverrideGetIsWide : DefaultGetIsWide;
+								Candidate.FNameEntry.LengthShift     = Shift;
+								Candidate.FNameEntry.LengthMask      = -1;
+								Candidate.FNameEntry.WideMask        = OverrideGetIsWide ? -1 : kDefaultNameWideMask;
+								Candidate.FNameEntry.GetEntryByteSize = OverrideGetEntryByteSize;
 
 								const int32 Walk = WalkPoolEntries(BlockStart, Candidate, nullptr);
 								if (Walk > BestWalk)
@@ -1386,18 +1429,20 @@ namespace LayoutDetection
 						// Masked variant: catches a 10-bit length field with flag bits packed above it.
 						if (((RawHeader >> Shift) & kDefaultPoolLengthMask) == kNoneStrLen)
 						{
-							for (int32 Stride : kPoolStrides)
+							for (int32 StrideIdx = 0; StrideIdx < StrideListCount; StrideIdx++)
 							{
+								const int32 Stride = StrideList[StrideIdx];
 								FNamePoolLayout Candidate      = *Out;
 								Candidate.FNameEntry.Header    = HeaderOffset;
 								Candidate.FNameEntry.String    = StringOffset;
 								Candidate.FNameEntry.Stride    = Stride;
 								Candidate.FNameEntry.GetLength = [Shift](uint16 H) -> int32
 								{ return (H >> Shift) & kDefaultPoolLengthMask; };
-								Candidate.FNameEntry.GetIsWide   = OverrideGetIsWide ? OverrideGetIsWide : DefaultGetIsWide;
-								Candidate.FNameEntry.LengthShift = Shift;
-								Candidate.FNameEntry.LengthMask  = kDefaultPoolLengthMask;
-								Candidate.FNameEntry.WideMask    = OverrideGetIsWide ? -1 : kDefaultNameWideMask;
+								Candidate.FNameEntry.GetIsWide       = OverrideGetIsWide ? OverrideGetIsWide : DefaultGetIsWide;
+								Candidate.FNameEntry.LengthShift     = Shift;
+								Candidate.FNameEntry.LengthMask      = kDefaultPoolLengthMask;
+								Candidate.FNameEntry.WideMask        = OverrideGetIsWide ? -1 : kDefaultNameWideMask;
+								Candidate.FNameEntry.GetEntryByteSize = OverrideGetEntryByteSize;
 
 								const int32 Walk = WalkPoolEntries(BlockStart, Candidate, nullptr);
 								if (Walk > BestWalk)
@@ -1423,18 +1468,86 @@ namespace LayoutDetection
 		}
 
 		/*
-		 * Two independent methods, tried in order.
-		 *
-		 * 1. Contiguity: a contiguous pool allocates blocks exactly (1 << BlocksBit) apart,
-		 *    so consecutive block pointers differ by that amount.
-		 * 2. Object voting: decode live UObject FName fields as (BlockIdx << B) | ByteOffset
-		 *    for each candidate B and score the values that land on a readable, plausibly
-		 *    named entry.
-		 *
-		 * Voting is deliberately not gated on block count. The previous implementation
-		 * nested it inside the contiguity check's `BlockCount >= 3` guard, making it
-		 * unreachable for small pools - exactly the case where contiguity has too few
-		 * pairs to be conclusive.
+		 * Measures block 0's real byte capacity by walking it with the same per-entry
+		 * decode WalkPoolEntries uses, but - unlike WalkPoolEntries - tolerant of an
+		 * isolated decode failure: a pool actively being written to by a live game can
+		 * be read mid-write, so one bad entry doesn't mean the block has ended. Only a
+		 * run of kExhaustionConsecutiveFailureLimit consecutive failures is treated as
+		 * the real end. Returns the offset just past the last entry that decoded
+		 * cleanly, or 0 if GetEntryByteSize isn't set (nothing to measure against).
+		 */
+		uintptr_t MeasureBlock0Capacity(uintptr_t BlockStart, const FNamePoolLayout& Layout, int32* OutDecoded = nullptr)
+		{
+			if (Layout.FNameEntry.Stride <= 0 || !Layout.FNameEntry.GetEntryByteSize)
+				return 0;
+
+			const int32 Stride = Layout.FNameEntry.Stride;
+
+			uintptr_t RunningOffset     = 0;
+			uintptr_t LastGoodOffset    = 0;
+			int32 ConsecutiveFailures   = 0;
+			int32 Decoded               = 0;
+
+			for (int32 i = 0; i < kBlockExhaustionMaxIterations; i++)
+			{
+				const uintptr_t RawEntry  = BlockStart + RunningOffset;
+				const uintptr_t EntryAddr = MD7::Globals::GDecryptCallbacks.NameStorage.Entry({.Address = RawEntry, .Index = i, .RawValue = RawEntry});
+
+				uint16 Header = 0;
+				if (!SafeReadDecrypted(EntryAddr + Layout.FNameEntry.Header, Header, MD7::Globals::GDecryptCallbacks.NamePool.FNameEntry.Header))
+					break; // Unreadable memory - genuinely past the end.
+
+				const int32 NameLen    = Layout.FNameEntry.GetLength(Header);
+				const bool bIsWide     = Layout.FNameEntry.GetIsWide(Header);
+				const int32 EntryBytes = Layout.FNameEntry.IsRedirectPadding(EntryAddr, NameLen) ? Stride : Layout.FNameEntry.GetEntryByteSize(Header, NameLen, bIsWide);
+
+				if (EntryBytes <= 0)
+					break; // No way to make progress.
+
+				bool bOk = NameLen == 0; // A redirect record is structurally valid regardless of content.
+
+				if (!bOk && NameLen >= kMinNameLen && NameLen <= kMaxNameLen)
+				{
+					uintptr_t StrAddr = EntryAddr + Layout.FNameEntry.String;
+					StrAddr           = MD7::Globals::GDecryptCallbacks.NamePool.FNameEntry.StringAddr({.Address = EntryAddr, .RawValue = StrAddr});
+
+					if (bIsWide)
+					{
+						bOk = WideNameDecodes(StrAddr, NameLen);
+					}
+					else
+					{
+						const std::string Name = ReadDecryptedName(StrAddr, NameLen);
+						bOk                     = static_cast<int32>(Name.size()) == NameLen && IsPlausibleNameText(Name);
+					}
+				}
+
+				RunningOffset += static_cast<uintptr_t>((EntryBytes + Stride - 1) / Stride) * static_cast<uintptr_t>(Stride);
+
+				if (bOk)
+				{
+					ConsecutiveFailures = 0;
+					Decoded++;
+					LastGoodOffset = RunningOffset;
+				}
+				else if (++ConsecutiveFailures >= kExhaustionConsecutiveFailureLimit)
+				{
+					break;
+				}
+			}
+
+			if (OutDecoded)
+				*OutDecoded = Decoded;
+
+			return LastGoodOffset;
+		}
+
+		/*
+		 * Three independent methods, tried in order: contiguity (block pointers
+		 * assumed (1 << BlocksBit) apart - the common case for a simple allocator),
+		 * exhaustion (walk block 0 to its real end once a second block proves it's
+		 * full - no allocator-placement assumption, for the allocators where
+		 * contiguity measures placement noise instead), then object voting.
 		 */
 		int32 GetBlocksBit(uintptr_t BlocksStart, int32 BlockCount, const FNamePoolLayout& Layout, const char** OutSource)
 		{
@@ -1485,6 +1598,33 @@ namespace LayoutDetection
 
 					if (PairCount > 0 && Matches == PairCount)
 						return Resolve("contiguity", Bit);
+				}
+			}
+
+			if (BlockCount >= 2)
+			{
+				uintptr_t FirstBlock = 0;
+				if (SafeRead(BlocksStart, FirstBlock))
+				{
+					FirstBlock = MD7::Globals::GDecryptCallbacks.NameStorage.Chunk({.Address = BlocksStart, .Index = 0, .RawValue = FirstBlock});
+
+					if (IsReadable(FirstBlock))
+					{
+						int32 Decoded                = 0;
+						const uintptr_t FinalOffset = MeasureBlock0Capacity(FirstBlock, Layout, &Decoded);
+
+						// A handful of entries isn't enough to trust as "exhausted".
+						if (Decoded >= kBlocksBitMinPairs && FinalOffset > 0)
+						{
+							const uintptr_t Stride = static_cast<uintptr_t>(std::max(1, Layout.FNameEntry.Stride));
+
+							for (int32 Bit = kBlocksBitMin; Bit <= kBlocksBitMax; Bit++)
+							{
+								if ((Stride << Bit) >= FinalOffset)
+									return Resolve("exhaustion", Bit);
+							}
+						}
+					}
 				}
 			}
 
@@ -1546,7 +1686,10 @@ namespace LayoutDetection
 							if (NameLen < 3 || NameLen > kMaxNameLen)
 								continue;
 
-							if (LooksLikePrintableNameAt(EntryAddr + Layout.FNameEntry.String, NameLen))
+							uintptr_t StrAddr = EntryAddr + Layout.FNameEntry.String;
+							StrAddr           = MD7::Globals::GDecryptCallbacks.NamePool.FNameEntry.StringAddr({.Address = EntryAddr, .RawValue = StrAddr});
+
+							if (LooksLikePrintableNameAt(StrAddr, NameLen))
 								Scores[Bit]++;
 						}
 					}
@@ -1654,15 +1797,27 @@ namespace LayoutDetection
 
 		// Returns true when a structural anchor was found (a block starting with "None"),
 		// meaning the candidate is worth dumping even though it was ultimately rejected.
-		bool EnumeratePoolCandidates(uintptr_t Root, const std::vector<uint8_t>& Header, const FOptions& Options, std::vector<FNamesCandidate>& Out, std::vector<std::string>& Details)
+		bool EnumeratePoolCandidates(uintptr_t Root, const std::vector<uint8_t>& Header, const FNamesOptions& Options, std::vector<FNamesCandidate>& Out, std::vector<std::string>& Details)
 		{
 			bool bAnyBlocks = false;
 
-			for (const FPointerRun& Run : CollectPointerRuns(Header))
+			std::vector<FPointerRun> Runs = CollectPointerRuns(Header);
+			if (Options.Pool.Blocks)
+				Runs.insert(Runs.begin(), FPointerRun{*Options.Pool.Blocks, 1});
+
+			for (const FPointerRun& Run : Runs)
 			{
 				const uintptr_t BlockSlot = Root + Run.Offset;
 
-				const uintptr_t FirstBlock = MD7::Globals::GDecryptCallbacks.NameStorage.Chunk({.Address = BlockSlot, .Index = 0, .RawValue = PeekPtr(Header, static_cast<size_t>(Run.Offset))});
+				// A hinted offset (Pool.Blocks) can sit beyond Header's scanned window, so
+				// the raw pointer is read live instead of peeked from that buffer.
+				uintptr_t RawBlockPtr = 0;
+				if (static_cast<size_t>(Run.Offset) + sizeof(void*) <= Header.size())
+					RawBlockPtr = PeekPtr(Header, static_cast<size_t>(Run.Offset));
+				else if (!SafeRead(BlockSlot, RawBlockPtr))
+					continue;
+
+				const uintptr_t FirstBlock = MD7::Globals::GDecryptCallbacks.NameStorage.Chunk({.Address = BlockSlot, .Index = 0, .RawValue = RawBlockPtr});
 
 				// Entry 0 of the block gets its own, separate entry decryption for this
 				// probe; DiscoverPoolEntryLayout/WalkPoolEntries redo it internally when
@@ -1675,10 +1830,11 @@ namespace LayoutDetection
 				bAnyBlocks = true;
 
 				FNamePoolLayout Layout;
-				Layout.Blocks = Run.Offset;
+				Layout.Blocks                       = Run.Offset;
+				Layout.FNameEntry.RedirectAlignment = Options.Pool.RedirectAlignment.value_or(0);
 
 				int32 WalkScore = 0;
-				if (!DiscoverPoolEntryLayout(FirstBlock, &Layout, &WalkScore, Options.PoolGetLength, Options.PoolGetIsWide))
+				if (!DiscoverPoolEntryLayout(FirstBlock, &Layout, &WalkScore, Options.Pool.GetLength, Options.Pool.GetIsWide, Options.Pool.GetEntryByteSize, Options.Pool.Stride))
 				{
 					Reject(Details, fmt::format("Pool: Blocks@+0x{:X} block0 0x{:X}, no (Header, Shift, Stride) triple decoded \"None\"", Run.Offset, FirstBlock));
 					continue;
@@ -1702,8 +1858,17 @@ namespace LayoutDetection
 				}
 
 				const char* BlocksBitSource = "unknown";
-				const int32 BlockCount      = std::max(std::max(1, Run.Count), AllocatedBlocks);
-				Layout.BlocksBit            = GetBlocksBit(Root + Run.Offset, BlockCount, Layout, &BlocksBitSource);
+
+				if (Options.Pool.BlocksBit)
+				{
+					Layout.BlocksBit = *Options.Pool.BlocksBit;
+					BlocksBitSource  = "hint";
+				}
+				else
+				{
+					const int32 BlockCount = std::max(std::max(1, Run.Count), AllocatedBlocks);
+					Layout.BlocksBit       = GetBlocksBit(Root + Run.Offset, BlockCount, Layout, &BlocksBitSource);
+				}
 
 				/*
 				 * MaxChunkIndex and ByteCursor are optional, and both are counted from the real
@@ -1736,11 +1901,38 @@ namespace LayoutDetection
 					return true;
 				};
 
+				bool bFoundCursorPair = false;
+
 				// FNameEntryAllocator declares CurrentBlock and CurrentByteCursor immediately
 				// before the block array, so that pair is tried first.
-				if (AllocatedBlocks > 0 && !TryOptionalPair(Layout.Blocks - 2 * static_cast<int32>(sizeof(int32))))
+				if (AllocatedBlocks > 0)
+					bFoundCursorPair = TryOptionalPair(Layout.Blocks - 2 * static_cast<int32>(sizeof(int32)));
+
+				// Some layouts declare them immediately after the block array instead - try
+				// right past the last populated pointer before falling back to a wider scan.
+				if (!bFoundCursorPair && AllocatedBlocks > 0)
+					bFoundCursorPair = TryOptionalPair(Layout.Blocks + AllocatedBlocks * static_cast<int32>(sizeof(void*)));
+
+				if (!bFoundCursorPair)
 				{
 					for (int32 Offset = 0; Offset + 2 * static_cast<int32>(sizeof(int32)) <= Layout.Blocks; Offset += sizeof(int32))
+					{
+						if (TryOptionalPair(Offset))
+						{
+							bFoundCursorPair = true;
+							break;
+						}
+					}
+				}
+
+				if (!bFoundCursorPair)
+				{
+					// Covers a block array declared with more capacity than is populated.
+					const int32 TailScanSize = Options.ScanSize.value_or(kBlocksTailScanSize);
+					const int32 TailStart    = Layout.Blocks + AllocatedBlocks * static_cast<int32>(sizeof(void*));
+					const int32 TailEnd      = TailStart + TailScanSize;
+
+					for (int32 Offset = TailStart; Offset + 2 * static_cast<int32>(sizeof(int32)) <= TailEnd; Offset += sizeof(int32))
 					{
 						if (TryOptionalPair(Offset))
 							break;
@@ -1792,7 +1984,10 @@ namespace LayoutDetection
 						if (Snapshot.FNameEntry.GetIsWide(EntryHeader))
 							return {};
 
-						return ReadDecryptedName(EntryAddr + Snapshot.FNameEntry.String, NameLen);
+						uintptr_t StrAddr = EntryAddr + Snapshot.FNameEntry.String;
+						StrAddr           = MD7::Globals::GDecryptCallbacks.NamePool.FNameEntry.StringAddr({.Address = EntryAddr, .RawValue = StrAddr});
+
+						return ReadDecryptedName(StrAddr, NameLen);
 					});
 				}
 
@@ -2008,13 +2203,13 @@ namespace LayoutDetection
 		 * A candidate is accepted only when it behaves like the count: the entry just below
 		 * it resolves and entries past it do not. The margin keeps the probe race-free.
 		 */
-		int32 DiscoverArrayNumElements(uintptr_t Root, uintptr_t ChunksBase, const FNameArrayLayout& Layout, int32 AllocatedChunkCount)
+		int32 DiscoverArrayNumElements(uintptr_t Root, uintptr_t ChunksBase, const FNameArrayLayout& Layout, int32 AllocatedChunkCount, int32 ScanSize)
 		{
 			if (Layout.ElementsPerChunk <= 0)
 				return -1;
 
 			std::vector<uint8_t> Wide;
-			if (ReadBlockBestEffort(Root, Wide, static_cast<size_t>(kNamesHeaderScanSize)) == 0)
+			if (ReadBlockBestEffort(Root, Wide, static_cast<size_t>(ScanSize)) == 0)
 				return -1;
 
 			auto EntryAt = [ChunksBase, &Layout](int32 Index) -> uintptr_t
@@ -2101,7 +2296,7 @@ namespace LayoutDetection
 		}
 
 		/// @copydoc EnumeratePoolCandidates
-		bool EnumerateArrayCandidates(uintptr_t Root, const std::vector<uint8_t>& Header, const FOptions& Options, std::vector<FNamesCandidate>& Out, std::vector<std::string>& Details)
+		bool EnumerateArrayCandidates(uintptr_t Root, const std::vector<uint8_t>& Header, const FNamesOptions& Options, std::vector<FNamesCandidate>& Out, std::vector<std::string>& Details)
 		{
 			bool bAnyChunks = false;
 
@@ -2149,10 +2344,11 @@ namespace LayoutDetection
 
 				// Nothing reads this offset - entries are walked until they run out - so a
 				// miss is recorded and the candidate carries on rather than being discarded.
-				Layout.NumElements = DiscoverArrayNumElements(Root, ChunksBase, Layout, ChunkCount);
+				const int32 NumElementsScanSize = Options.ScanSize.value_or(kArrayNumElementsScanSize);
+				Layout.NumElements              = DiscoverArrayNumElements(Root, ChunksBase, Layout, ChunkCount, NumElementsScanSize);
 				if (Layout.NumElements == -1)
 				{
-					Reject(Details, fmt::format("Array: Chunks@+0x{:X} EPC=0x{:X} chunks={}, no int32 within 0x{:X} bytes behaved like NumElements - optional, continuing", Run.Offset, ElementsPerChunk, ChunkCount, kNamesHeaderScanSize));
+					Reject(Details, fmt::format("Array: Chunks@+0x{:X} EPC=0x{:X} chunks={}, no int32 within 0x{:X} bytes behaved like NumElements - optional, continuing", Run.Offset, ElementsPerChunk, ChunkCount, NumElementsScanSize));
 				}
 
 				std::vector<std::string> Names;
@@ -2228,7 +2424,7 @@ namespace LayoutDetection
 
 	} // namespace
 
-	FObjectsDetectionResult DetectObjectsLayout(uintptr_t CandidateAddress, const FOptions& Options)
+	FObjectsDetectionResult DetectObjectsLayout(uintptr_t CandidateAddress, const FObjectsOptions& Options)
 	{
 		FObjectsDetectionResult Result;
 
@@ -2247,7 +2443,7 @@ namespace LayoutDetection
 		for (uintptr_t Root : BuildObjectRoots(CandidateAddress))
 		{
 			std::vector<uint8_t> Header;
-			if (!ReadBlock(Root, Header, static_cast<size_t>(kHeaderReadSize)))
+			if (!ReadBlock(Root, Header, static_cast<size_t>(Options.ScanSize.value_or(kHeaderReadSize))))
 				continue;
 
 			if (!bRequireFixed)
@@ -2333,7 +2529,206 @@ namespace LayoutDetection
 		return Result;
 	}
 
-	FNamesDetectionResult DetectNamesLayout(uintptr_t CandidateAddress, const FOptions& Options)
+	int32 FindPoolBlocksOffset(uintptr_t NamesPtr, size_t ScanLimit, uint32 BlockBytes, const std::function<bool(uintptr_t)>& IsFirstBlock, std::string* OutError)
+	{
+		// FNameMaxBlocks: the allocator's Blocks array never holds more.
+		constexpr uint32 kMaxBlocks = 0x2000;
+
+		std::vector<uint8> Pool(ScanLimit + (kMaxBlocks + 2) * sizeof(uintptr_t));
+		const size_t Got = MD7::Globals::GMemory->ReadBytes(NamesPtr, Pool.data(), Pool.size());
+
+		const auto Load32 = [&Pool](size_t Offset)
+		{
+			uint32 Value;
+			std::memcpy(&Value, Pool.data() + Offset, sizeof(Value));
+			return Value;
+		};
+
+		const auto LoadPtr = [&Pool](size_t Offset)
+		{
+			uintptr_t Value;
+			std::memcpy(&Value, Pool.data() + Offset, sizeof(Value));
+			return Value;
+		};
+
+		int32 Found = -1;
+
+		for (size_t Offset = sizeof(uintptr_t); Offset < std::min(Got, ScanLimit); Offset += sizeof(uintptr_t))
+		{
+			const uint32 CurrentBlock = Load32(Offset - 2 * sizeof(uint32));
+			const uint32 ByteCursor   = Load32(Offset - sizeof(uint32));
+
+			if (CurrentBlock >= kMaxBlocks || ByteCursor == 0 || ByteCursor > BlockBytes)
+				continue;
+
+			if (Offset + (CurrentBlock + 2) * sizeof(uintptr_t) > Got)
+				continue;
+
+			bool bAllocatedRun = LoadPtr(Offset + (CurrentBlock + 1) * sizeof(uintptr_t)) == 0;
+
+			for (uint32 Block = 0; bAllocatedRun && Block <= CurrentBlock; Block++)
+				bAllocatedRun = LoadPtr(Offset + Block * sizeof(uintptr_t)) != 0;
+
+			if (!bAllocatedRun || !MD7::Globals::GMemory->IsAddressReadable(LoadPtr(Offset)) || !IsFirstBlock(LoadPtr(Offset)))
+				continue;
+
+			if (Found >= 0)
+			{
+				if (OutError)
+					*OutError = fmt::format("Both +0x{:X} and +0x{:X} hold a confirmed block array.", Found, Offset);
+
+				return -1;
+			}
+
+			Found = static_cast<int32>(Offset);
+		}
+
+		if (Found < 0 && OutError)
+			*OutError = fmt::format("No block array in the first 0x{:X} bytes at 0x{:X} passed the first-block check.", ScanLimit, NamesPtr);
+
+		return Found;
+	}
+
+	namespace
+	{
+		/*
+		 * Orders the two int32 fields of a redirect entry (header length 0). The base index names an earlier
+		 * entry that holds characters, while a Number read in its place mostly lands mid-entry or on another
+		 * redirect. Walking past redirects needs their size, so this runs only when GetEntryByteSize is known.
+		 */
+		void DetectRedirectFieldOrder(uintptr_t Root, FNamePoolLayout& Layout)
+		{
+			constexpr int32 kMaxBlocks   = 0x2000;
+			constexpr int32 kMinSamples  = 16;
+			constexpr int32 kMinSharePct = 90;
+
+			auto& Entry = Layout.FNameEntry;
+
+			if (!Entry.GetEntryByteSize || Entry.Stride <= 0 || Layout.Blocks < 0 || Layout.MaxChunkIndex < 0)
+				return;
+
+			int32 MaxChunkIndex = -1;
+			if (!SafeRead(Root + Layout.MaxChunkIndex, MaxChunkIndex) || MaxChunkIndex < 0 || MaxChunkIndex >= kMaxBlocks)
+				return;
+
+			int32 ByteCursor = -1;
+			if (Layout.ByteCursor >= 0)
+				SafeRead(Root + Layout.ByteCursor, ByteCursor);
+
+			const int32 FirstOffset    = Entry.GetRedirectBaseIndexOffset();
+			const int32 SecondOffset   = FirstOffset + static_cast<int32>(sizeof(int32));
+			const uintptr_t Stride     = static_cast<uintptr_t>(Entry.Stride);
+			const uintptr_t BlockBytes = (uintptr_t(1) << Layout.BlocksBit) * Stride;
+
+			struct FSample
+			{
+				int32 Index;
+				int32 First;
+				int32 Second;
+			};
+
+			std::vector<bool> IsNameStart(static_cast<size_t>(MaxChunkIndex + 1) << Layout.BlocksBit);
+			std::vector<FSample> Samples;
+
+			for (int32 Block = 0; Block <= MaxChunkIndex; Block++)
+			{
+				const uintptr_t Slot = Root + Layout.Blocks + Block * sizeof(uintptr_t);
+
+				uintptr_t BlockStart = 0;
+				if (!SafeRead(Slot, BlockStart))
+					break;
+
+				BlockStart = MD7::Globals::GDecryptCallbacks.NameStorage.Chunk({.Address = Slot, .Index = Block, .RawValue = BlockStart});
+
+				const uintptr_t End = (Block == MaxChunkIndex && ByteCursor > 0) ? std::min(static_cast<uintptr_t>(ByteCursor), BlockBytes) : BlockBytes;
+
+				for (uintptr_t Offset = 0; Offset < End;)
+				{
+					const int32 InBlock       = static_cast<int32>(Offset / Stride);
+					const uintptr_t RawEntry  = BlockStart + Offset;
+					const uintptr_t EntryAddr = MD7::Globals::GDecryptCallbacks.NameStorage.Entry({.Address = RawEntry, .Index = InBlock, .RawValue = RawEntry});
+
+					uint16 Header = 0;
+					if (!SafeReadDecrypted(EntryAddr + Entry.Header, Header, MD7::Globals::GDecryptCallbacks.NamePool.FNameEntry.Header))
+						break;
+
+					const int32 NameLen = Entry.GetLength(Header);
+					const int32 Index   = (Block << Layout.BlocksBit) | InBlock;
+
+					if (Entry.IsRedirectPadding(EntryAddr, NameLen))
+					{
+						Offset += Stride;
+						continue;
+					}
+
+					// The allocator starts a new block for an entry that does not fit, so a shorter tail is unused
+					// and its fields would lie past the block, in memory that may be unmapped.
+					const int32 EntryBytes = Entry.GetEntryByteSize(Header, NameLen, Entry.GetIsWide(Header));
+					if (EntryBytes <= 0 || Offset + static_cast<uintptr_t>(EntryBytes) > End)
+						break;
+
+					if (NameLen == 0)
+					{
+						int32 First  = 0;
+						int32 Second = 0;
+						if (!SafeRead(EntryAddr + FirstOffset, First) || !SafeRead(EntryAddr + SecondOffset, Second))
+							break;
+
+						// The unused end of a block reads as an all-zero record.
+						if (First == 0 && Second == 0)
+							break;
+
+						Samples.push_back({Index, First, Second});
+					}
+					else
+					{
+						IsNameStart[Index] = true;
+					}
+
+					Offset += (static_cast<uintptr_t>(EntryBytes) + Stride - 1) / Stride * Stride;
+				}
+			}
+
+			const auto NamesEarlierEntry = [&IsNameStart](int32 Candidate, int32 Index)
+			{ return Candidate >= 0 && Candidate < Index && IsNameStart[static_cast<size_t>(Candidate)]; };
+
+			int32 FirstVotes  = 0;
+			int32 SecondVotes = 0;
+
+			for (const FSample& Sample : Samples)
+			{
+				FirstVotes += NamesEarlierEntry(Sample.First, Sample.Index);
+				SecondVotes += NamesEarlierEntry(Sample.Second, Sample.Index);
+			}
+
+			const int32 NumSamples = static_cast<int32>(Samples.size());
+
+			// Redirects exist only in builds with outline numbers (some UE5 configurations).
+			if (NumSamples == 0)
+			{
+				MD7::Globals::GLogger.FmtWrite(ELogLevel::Debug, "DetectRedirectFieldOrder: No redirect entries in the pool.\n");
+				return;
+			}
+
+			const bool bFirstHolds = NumSamples >= kMinSamples && FirstVotes * 100 >= NumSamples * kMinSharePct;
+			const bool bSecondHolds = NumSamples >= kMinSamples && SecondVotes * 100 >= NumSamples * kMinSharePct;
+			const bool bSwapped     = bSecondHolds && !bFirstHolds;
+
+			if (bSwapped)
+			{
+				Entry.RedirectBaseIndex = SecondOffset;
+				Entry.RedirectNumber    = FirstOffset;
+			}
+
+			const ELogLevel Level = bFirstHolds != bSecondHolds ? ELogLevel::Info : ELogLevel::Warning;
+			MD7::Globals::GLogger.FmtWrite(Level, "DetectRedirectFieldOrder: {}/{} redirects name an earlier entry through +0x{:X}, {} through +0x{:X}; {}, base index at +0x{:X}, Number at +0x{:X}.\n",
+			                               FirstVotes, NumSamples, FirstOffset, SecondVotes, SecondOffset,
+			                               bFirstHolds != bSecondHolds ? "detected" : "inconclusive, keeping the engine order",
+			                               Entry.GetRedirectBaseIndexOffset(), Entry.GetRedirectNumberOffset());
+		}
+	} // namespace
+
+	FNamesDetectionResult DetectNamesLayout(uintptr_t CandidateAddress, const FNamesOptions& Options)
 	{
 		FNamesDetectionResult Result;
 
@@ -2360,7 +2755,8 @@ namespace LayoutDetection
 			// cannot supply the full window, and a short read still reaches offsets a 0x100
 			// header never would.
 			std::vector<uint8_t> Header;
-			if (ReadBlockBestEffort(Root, Header, static_cast<size_t>(kNamesPointerScanSize)) == 0)
+			const size_t ScanSize = static_cast<size_t>(Options.ScanSize.value_or(kNamesPointerScanSize));
+			if (ReadBlockBestEffort(Root, Header, ScanSize) == 0)
 				continue;
 
 			if (!bRequireArray)
@@ -2439,23 +2835,29 @@ namespace LayoutDetection
 		if (Result.Layout->GetType() == ENamesType::Pool)
 		{
 			FNamePoolLayout* Pool = static_cast<FNamePoolLayout*>(Result.Layout.get());
-			if (Options.PoolGetLength)
+			if (Options.Pool.GetLength)
 			{
-				Pool->FNameEntry.GetLength   = Options.PoolGetLength;
+				Pool->FNameEntry.GetLength   = Options.Pool.GetLength;
 				Pool->FNameEntry.LengthShift = -1;
 			}
-			if (Options.PoolGetIsWide)
+			if (Options.Pool.GetIsWide)
 			{
-				Pool->FNameEntry.GetIsWide = Options.PoolGetIsWide;
+				Pool->FNameEntry.GetIsWide = Options.Pool.GetIsWide;
 				Pool->FNameEntry.WideMask  = -1;
 			}
+			if (Options.Pool.GetEntryByteSize)
+				Pool->FNameEntry.GetEntryByteSize = Options.Pool.GetEntryByteSize;
+			if (Options.Pool.Stride)
+				Pool->FNameEntry.Stride = *Options.Pool.Stride;
+
+			DetectRedirectFieldOrder(CandidateAddress, *Pool);
 		}
 		else
 		{
 			FNameArrayLayout* Arr = static_cast<FNameArrayLayout*>(Result.Layout.get());
-			if (Options.ArrayGetIsWide)
+			if (Options.Array.GetIsWide)
 			{
-				Arr->FNameEntry.GetIsWide = Options.ArrayGetIsWide;
+				Arr->FNameEntry.GetIsWide = Options.Array.GetIsWide;
 				Arr->FNameEntry.WideMask  = -1;
 			}
 		}
@@ -2471,7 +2873,7 @@ namespace LayoutDetection
 		return Result;
 	}
 
-	FObjectsTestResult TestObjectsLayout(uintptr_t CandidateAddress, const IObjectsLayout* Layout, const FOptions& Options)
+	FObjectsTestResult TestObjectsLayout(uintptr_t CandidateAddress, const IObjectsLayout* Layout, const FObjectsOptions& Options)
 	{
 		FObjectsTestResult Result;
 
@@ -2617,7 +3019,7 @@ namespace LayoutDetection
 		return Result;
 	}
 
-	FNamesTestResult TestNamesLayout(uintptr_t CandidateAddress, const INamesLayout* Layout, const FOptions& Options)
+	FNamesTestResult TestNamesLayout(uintptr_t CandidateAddress, const INamesLayout* Layout, const FNamesOptions& Options)
 	{
 		((void)Options);
 

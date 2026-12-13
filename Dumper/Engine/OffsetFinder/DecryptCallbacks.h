@@ -184,6 +184,10 @@ struct FDecryptCallbacks
 		{
 			/// @brief Decrypts the header holding length and flags.
 			FDecryptFn<uint16> Header = DecryptIdentity<uint16>;
+
+			/// @brief Resolves the address an entry's characters are read from. Takes the
+			/// candidate address from RawValue; Address carries the FNameEntry address.
+			FDecryptFn<uintptr_t> StringAddr = DecryptIdentity<uintptr_t>;
 		} FNameEntry;
 	} NamePool;
 

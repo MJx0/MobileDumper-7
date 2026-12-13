@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -89,6 +90,15 @@ struct FNameArrayLayout : public INamesLayout
 	inline ENamesType GetType() const override { return ENamesType::Array; }
 };
 
+/// @brief A resolved numbered-name redirect (FNamePool entry header length == 0):
+/// the base entry's comparison index and the raw stored Number (0 = no suffix,
+/// Number - 1 = the actual suffix).
+struct FNumberedNameRedirect
+{
+	int32 BaseIndex = 0;
+	int32 Number    = 0;
+};
+
 /**
  * @brief Layout of an FNamePool.
  *
@@ -133,8 +143,39 @@ struct FNamePoolLayout : public INamesLayout
 		/// replaced it.
 		int32 WideMask;
 
+		/// @brief Overrides the entry's byte size for advancing a walk. Default (nullptr)
+		/// assumes inline characters: `String + NameLen * (bIsWide ? 2 : 1)`.
+		std::function<int32(uint16 Header, int32 NameLen, bool bIsWide)> GetEntryByteSize;
+
+		/// @brief Offset of a redirect entry's base index, the index of the entry it adds a Number to.
+		/// Optional: -1 for the engine's position, the first field of the redirect record.
+		int32 RedirectBaseIndex;
+		/// @brief Offset of a redirect entry's Number (0 = no suffix, otherwise the suffix plus one).
+		/// Optional: -1 for the engine's position, right after the base index.
+		int32 RedirectNumber;
+		/// @brief Alignment the allocator keeps a redirect entry's int32 fields on, padding before the
+		/// entry when needed. Optional: 0 when redirects are packed like any other entry.
+		int32 RedirectAlignment;
+
 		/// @brief True when every required entry offset has been resolved.
 		inline bool IsValid() const { return Stride != -1 && Header != -1 && String != -1 && GetIsWide && GetLength; }
+
+		/// @brief Offset of a redirect entry's base index, RedirectBaseIndex or the engine's position.
+		/// A 6-byte String offset is a header plus padding, so the record starts 4-aligned after it.
+		inline int32 GetRedirectBaseIndexOffset() const { return RedirectBaseIndex >= 0 ? RedirectBaseIndex : String + (String == 6 ? 2 : 0); }
+		/// @brief Offset of a redirect entry's Number, RedirectNumber or the engine's position.
+		inline int32 GetRedirectNumberOffset() const { return RedirectNumber >= 0 ? RedirectNumber : GetRedirectBaseIndexOffset() + static_cast<int32>(sizeof(int32)); }
+
+		/// @brief True when a zero-length entry at EntryAddr is one Stride of padding rather than a redirect,
+		/// because a redirect there would miss RedirectAlignment.
+		inline bool IsRedirectPadding(uintptr_t EntryAddr, int32 NameLen) const
+		{
+			if (NameLen != 0 || RedirectAlignment <= 1)
+				return false;
+
+			const uintptr_t Fields = EntryAddr + static_cast<uintptr_t>(std::min(GetRedirectBaseIndexOffset(), GetRedirectNumberOffset()));
+			return Fields % static_cast<uintptr_t>(RedirectAlignment) != 0;
+		}
 	} FNameEntry;
 
 	FNamePoolLayout()
@@ -142,7 +183,7 @@ struct FNamePoolLayout : public INamesLayout
 	      MaxChunkIndex(-1),
 	      ByteCursor(-1),
 	      Blocks(-1),
-	      FNameEntry({-1, -1, -1, nullptr, nullptr, -1, -1, 0x1})
+	      FNameEntry({-1, -1, -1, nullptr, nullptr, -1, -1, 0x1, nullptr, -1, -1, 0})
 	{
 	}
 
@@ -429,9 +470,8 @@ namespace LayoutDetection
 	inline constexpr int32 kNameIndexSampleCount = 5;
 	/// @brief Entry indices sampled when locating the array index field.
 	inline constexpr int32 kNameIndexSampleIdx[5] = {1, 4, 8, 20, 50};
-	/// @brief Bytes searched for the element counter. A legacy names struct declares
-	///        its chunk table inline and places the counter after it.
-	inline constexpr int32 kNamesHeaderScanSize = 0x1000;
+	/// @brief Bytes searched for a legacy array's NumElements counter.
+	inline constexpr int32 kArrayNumElementsScanSize = 0x1000;
 	/// @brief Bytes searched for the block or chunk pointer array
 	inline constexpr int32 kNamesPointerScanSize = 0x4000;
 	/// @brief Entries skipped past a candidate count before probing.
@@ -465,6 +505,15 @@ namespace LayoutDetection
 	inline constexpr int32 kBlocksBitMinVotes = 2;
 	/// @brief Blocks required before the contiguity method is meaningful.
 	inline constexpr int32 kBlocksBitMinPairs = 3;
+	/// @brief Entries walked when measuring block 0's real capacity by exhaustion.
+	inline constexpr int32 kBlockExhaustionMaxIterations = 600000;
+	/// @brief Consecutive decode failures required before the exhaustion measurement
+	/// concludes a block has truly ended, rather than hit an isolated bad entry (a
+	/// live, actively-mutating pool can be read mid-write).
+	inline constexpr int32 kExhaustionConsecutiveFailureLimit = 8;
+	/// @brief Bytes searched past the last populated Blocks[] pointer for
+	/// MaxChunkIndex/ByteCursor.
+	inline constexpr int32 kBlocksTailScanSize = 0x1000;
 	/// @brief Bytes of a UObject scanned for its FName index field.
 	inline constexpr int32 kFNameFieldScan = kPtrSize * 6;
 
@@ -517,40 +566,72 @@ namespace LayoutDetection
 	};
 
 	/**
-	 * @brief Hints and tuning shared by detection and testing.
+	 * @brief Tuning shared by every detector and tester, objects or names alike.
 	 */
 	struct FOptions
 	{
-		/// @brief Preferred objects structure kind, if known.
-		std::optional<EObjectsType> ObjectsTypeHint;
-		/// @brief Preferred names structure kind, if known.
-		std::optional<ENamesType> NamesTypeHint;
-		/// @brief How the hints above are applied.
+		/// @brief How a derived struct's type hint is applied.
 		EHintMode HintMode = EHintMode::Prefer;
-
 		/// @brief Upper bound on entries sampled during deep validation.
 		int32 MaxSamples = kDefaultMaxSamples;
 		/// @brief Confidence a candidate must reach to be accepted.
 		double MinimumConfidence = kDefaultMinConfidence;
 		/// @brief Run the deeper validation stages.
 		bool bEnableDeepValidation = true;
-
 		/// @brief Decode sampled UObject FNames through a names candidate. Skipped when
 		///        ObjectArray is not yet initialized, keeping names detection standalone.
 		bool bEnableCrossValidation = true;
+	};
 
-		/// @brief Overrides the FNameEntry length extraction for FNamePool layouts.
-		/// When set, takes precedence over the default shift-based extraction found during detection.
-		/// Structural detection (stride, header offset, etc.) still runs normally.
-		std::function<int32(uint16)> PoolGetLength;
-		/// @brief Overrides the FNameEntry wide-flag extraction for FNamePool layouts.
-		/// When set, takes precedence over the default mask-based extraction found during detection.
-		/// Structural detection (stride, header offset, etc.) still runs normally.
-		std::function<bool(uint16)> PoolGetIsWide;
-		/// @brief Overrides the FNameEntry wide-flag extraction for FNameArray layouts.
-		/// When set, takes precedence over the default `NameIdx & 1` extraction.
-		/// Structural detection still runs normally.
-		std::function<bool(int32)> ArrayGetIsWide;
+	/**
+	 * @brief Hints for discovering or testing an objects layout.
+	 */
+	struct FObjectsOptions : public FOptions
+	{
+		/// @brief Preferred objects structure kind, if known.
+		std::optional<EObjectsType> ObjectsTypeHint;
+		/// @brief Overrides the scan window used while discovering an objects layout.
+		std::optional<int32> ScanSize;
+	};
+
+	/**
+	 * @brief Hints for discovering or testing a names layout.
+	 */
+	struct FNamesOptions : public FOptions
+	{
+		/// @brief Preferred names structure kind, if known.
+		std::optional<ENamesType> NamesTypeHint;
+
+		/// @brief Overrides every scan window used while discovering a names layout.
+		std::optional<int32> ScanSize;
+
+		/// @brief Hints for an FNamePool names layout.
+		struct FPoolHints
+		{
+			/// @brief Overrides the FNameEntry length extraction.
+			std::function<int32(uint16)> GetLength;
+			/// @brief Overrides the FNameEntry wide-flag extraction.
+			std::function<bool(uint16)> GetIsWide;
+			/// @brief Overrides the FNameEntry byte size for entries that aren't inline
+			/// characters. See FNamePoolLayout::FNameEntry::GetEntryByteSize.
+			std::function<int32(uint16, int32, bool)> GetEntryByteSize;
+			/// @brief Forces FNameEntry.Stride, skipping the brute-force {1, 2, 4} search.
+			std::optional<int32> Stride;
+			/// @brief Forces the Blocks offset, skipping the pointer-run scan.
+			std::optional<int32> Blocks;
+			/// @brief Forces BlocksBit, skipping GetBlocksBit's own detection.
+			std::optional<int32> BlocksBit;
+			/// @brief Sets FNameEntry.RedirectAlignment, for allocators that pad before redirect entries.
+			std::optional<int32> RedirectAlignment;
+		} Pool;
+
+		/// @brief Hints for a legacy indirect name array layout.
+		struct FArrayHints
+		{
+			/// @brief Overrides the FNameEntry wide-flag extraction. Takes precedence
+			/// over the default `NameIdx & 1` extraction.
+			std::function<bool(int32)> GetIsWide;
+		} Array;
 	};
 
 	/**
@@ -640,7 +721,7 @@ namespace LayoutDetection
 	 * @param Options Hints and tuning.
 	 * @return The detected layout with its confidence and diagnostics. Never assigns @c MD7::Globals::GLayouts.
 	 */
-	FObjectsDetectionResult DetectObjectsLayout(uintptr_t CandidateAddress, const FOptions& Options = {});
+	FObjectsDetectionResult DetectObjectsLayout(uintptr_t CandidateAddress, const FObjectsOptions& Options = {});
 
 	/**
 	 * @brief Discovers the names layout at a candidate address.
@@ -652,7 +733,23 @@ namespace LayoutDetection
 	 * @param Options Hints and tuning.
 	 * @return The detected layout with its confidence and diagnostics. Never assigns @c MD7::Globals::GLayouts.
 	 */
-	FNamesDetectionResult DetectNamesLayout(uintptr_t CandidateAddress, const FOptions& Options = {});
+	FNamesDetectionResult DetectNamesLayout(uintptr_t CandidateAddress, const FNamesOptions& Options = {});
+
+	/**
+	 * @brief Locates FNameEntryAllocator::Blocks inside an FNamePool by the allocator's own bookkeeping.
+	 *
+	 * CurrentBlock and CurrentByteCursor sit right before Blocks; blocks up to CurrentBlock are
+	 * allocated and the next slot is null. That shape alone repeats in pool data, so every match
+	 * must also pass @p IsFirstBlock, which decodes the candidate's first block.
+	 *
+	 * @param NamesPtr Address of the pool.
+	 * @param ScanLimit How far into the pool Blocks may start.
+	 * @param BlockBytes Size of one block; bounds CurrentByteCursor.
+	 * @param IsFirstBlock Confirms a candidate given the address of its block 0.
+	 * @param OutError Receives the reason on failure.
+	 * @return Offset of Blocks from @p NamesPtr, or -1 when no candidate or more than one is confirmed.
+	 */
+	int32 FindPoolBlocksOffset(uintptr_t NamesPtr, size_t ScanLimit, uint32 BlockBytes, const std::function<bool(uintptr_t)>& IsFirstBlock, std::string* OutError = nullptr);
 
 	/**
 	 * @brief Validates an already-known objects layout against target memory.
@@ -665,7 +762,7 @@ namespace LayoutDetection
 	 * @param Options Tuning; hints are ignored.
 	 * @return Validity, confidence and diagnostics.
 	 */
-	FObjectsTestResult TestObjectsLayout(uintptr_t CandidateAddress, const IObjectsLayout* Layout, const FOptions& Options = {});
+	FObjectsTestResult TestObjectsLayout(uintptr_t CandidateAddress, const IObjectsLayout* Layout, const FObjectsOptions& Options = {});
 
 	/**
 	 * @brief Validates an already-known names layout against target memory.
@@ -678,7 +775,7 @@ namespace LayoutDetection
 	 * @param Options Tuning; hints are ignored.
 	 * @return Validity, confidence and diagnostics.
 	 */
-	FNamesTestResult TestNamesLayout(uintptr_t CandidateAddress, const INamesLayout* Layout, const FOptions& Options = {});
+	FNamesTestResult TestNamesLayout(uintptr_t CandidateAddress, const INamesLayout* Layout, const FNamesOptions& Options = {});
 
 	/**
 	 * @brief Logs the raw bytes around a candidate for offline diagnosis.
