@@ -70,7 +70,7 @@ public:
 class EnumInfoHandle
 {
 private:
-	const EnumInfo* Info;
+	const EnumInfo* Info = nullptr;
 
 public:
 	EnumInfoHandle() = default;

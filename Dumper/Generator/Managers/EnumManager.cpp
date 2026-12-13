@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "../../Engine/Unreal/ObjectArray.h"
 
@@ -119,6 +121,17 @@ CollisionInfoIterator EnumInfoHandle::GetMemberCollisionInfoIterator() const
 
 void EnumManager::InitInternal()
 {
+	struct FPendingEnumName
+	{
+		int32 Index;
+		int32 PackageIndex;
+		std::string PrefixedName;
+		bool bPrefixWasAdded;
+	};
+
+	// Names are assigned after the loop: they depend on every other enum in the same package.
+	std::vector<FPendingEnumName> PendingNames;
+
 	for (auto Obj : ObjectArray())
 	{
 		if (Obj.HasAnyFlags(EObjectFlags::ClassDefaultObject))
@@ -176,9 +189,11 @@ void EnumManager::InitInternal()
 		{
 			UEEnum ObjAsEnum = Obj.Cast<UEEnum>();
 
-			/* Add name to override info */
 			EnumInfo& NewOrExistingInfo = EnumInfoOverrides[Obj.GetIndex()];
-			NewOrExistingInfo.Name      = UniqueEnumNameTable.FindOrAdd(ObjAsEnum.GetEnumPrefixedName()).first;
+
+			std::string PrefixedName   = ObjAsEnum.GetEnumPrefixedName();
+			const bool bPrefixWasAdded = PrefixedName != ObjAsEnum.GetValidName();
+			PendingNames.push_back({Obj.GetIndex(), ObjAsEnum.GetPackageIndex(), std::move(PrefixedName), bPrefixWasAdded});
 
 			uint64 EnumMaxValue    = 0x0;
 			int64 EnumMinValue     = 0x0;
@@ -267,6 +282,27 @@ void EnumManager::InitInternal()
 				NewOrExistingInfo.bWasEnumSizeInitialized = true;
 			}
 		}
+	}
+
+	/*
+	 * The 'E' prefix is only added when missing, so 'EFoo' and 'Foo' in one package both become 'EFoo', which a package
+	 * namespace cannot tell apart. Within a package, enums that got the prefix keep their name and the others take one
+	 * more 'E' on a clash (the form they'd get with the prefix always added).
+	 */
+	std::stable_sort(PendingNames.begin(), PendingNames.end(), [](const FPendingEnumName& A, const FPendingEnumName& B)
+	{ return A.bPrefixWasAdded && !B.bPrefixWasAdded; });
+
+	std::unordered_map<int32, std::unordered_set<std::string>> TakenNamesPerPackage;
+
+	for (const FPendingEnumName& Pending : PendingNames)
+	{
+		std::unordered_set<std::string>& TakenNames = TakenNamesPerPackage[Pending.PackageIndex];
+
+		std::string Name = Pending.PrefixedName;
+		while (!TakenNames.insert(Name).second)
+			Name = 'E' + Name;
+
+		EnumInfoOverrides[Pending.Index].Name = UniqueEnumNameTable.FindOrAdd(Name).first;
 	}
 }
 
