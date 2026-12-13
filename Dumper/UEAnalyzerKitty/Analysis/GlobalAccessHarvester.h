@@ -3,7 +3,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
-#include <unordered_map>
+#include <span>
+#include <utility>
 #include <vector>
 
 #include "../../Memory/IMemory.h"
@@ -50,44 +51,72 @@ namespace UEAnalyzerKitty
 	};
 
 	/**
-	 * @brief A small set of scalars kept as a sorted vector.
-	 *
-	 * Chosen over std::unordered_set for footprint, not speed: an image yields
-	 * ~200k AccessInfo entries and each held two node-based sets, every non-empty
-	 * one of which paid a bucket array plus a node allocation. These sets hold a
-	 * handful of values, are capped, and are read far more often than written, so
-	 * a sorted vector is both smaller and faster to query.
+	 * @brief Read-only slice of a pool owned by an AccessMap.
 	 */
 	template <typename T>
-	class SmallSet
+	class PooledSpan
 	{
 	public:
-		/// @brief Inserts Value if absent. @return true when it was added.
-		bool insert(T Value)
+		PooledSpan() = default;
+		PooledSpan(const T* Data, size_t Size)
+		    : Data_(Data),
+		      Size_(Size)
 		{
-			const auto At = std::lower_bound(Values_.begin(), Values_.end(), Value);
-			if (At != Values_.end() && *At == Value)
-				return false;
-			Values_.insert(At, Value);
-			return true;
 		}
 
-		/// @brief 1 when Value is present, 0 otherwise. Named to match std::set.
-		size_t count(T Value) const
-		{
-			const auto At = std::lower_bound(Values_.begin(), Values_.end(), Value);
-			return (At != Values_.end() && *At == Value) ? 1u : 0u;
-		}
+		size_t size() const { return Size_; }
+		bool empty() const { return Size_ == 0; }
+		const T* begin() const { return Data_; }
+		const T* end() const { return Data_ + Size_; }
 
-		size_t size() const { return Values_.size(); } ///< @brief Element count.
-		bool empty() const { return Values_.empty(); } ///< @brief True when none.
-
-		/// Ascending iteration, which a hash set could not promise.
-		typename std::vector<T>::const_iterator begin() const { return Values_.begin(); }
-		typename std::vector<T>::const_iterator end() const { return Values_.end(); }
+		operator std::span<const T>() const { return {Data_, Size_}; }
 
 	private:
-		std::vector<T> Values_;
+		const T* Data_ = nullptr;
+		size_t Size_   = 0;
+	};
+
+	/**
+	 * @brief Ascending PooledSpan with set-style membership.
+	 */
+	template <typename T>
+	class SortedSpan : public PooledSpan<T>
+	{
+	public:
+		using PooledSpan<T>::PooledSpan;
+
+		/// @brief 1 when Value is present, 0 otherwise. Named to match std::set.
+		size_t count(T Value) const { return std::binary_search(this->begin(), this->end(), Value) ? 1u : 0u; }
+	};
+
+	/**
+	 * @brief Which chunk-size constants were seen near a global.
+	 *
+	 * Only kNumElementsPerChunk_4_20 and kNumElementsPerChunk_4_21 are ever
+	 * recorded (the harvester filters on them), so two bits hold the whole set.
+	 */
+	class ChunkConstantSet
+	{
+	public:
+		void insert(uint32_t Value) { Bits_ |= BitOf(Value); }
+
+		/// @brief 1 when Value is present, 0 otherwise. Named to match std::set.
+		size_t count(uint32_t Value) const { return (Bits_ & BitOf(Value)) ? 1u : 0u; }
+
+		bool empty() const { return Bits_ == 0; }
+
+	private:
+		static uint8_t BitOf(uint32_t Value)
+		{
+			if (Value == kNumElementsPerChunk_4_20)
+				return 1u;
+			if (Value == kNumElementsPerChunk_4_21)
+				return 2u;
+			return 0u;
+		}
+
+		/// No initializer, so harvest records holding one stay trivially constructible.
+		uint8_t Bits_;
 	};
 
 	/**
@@ -98,25 +127,26 @@ namespace UEAnalyzerKitty
 		uint32_t Count = 0; ///< Total observations, including those beyond the site cap.
 		uint8_t Kinds  = 0; ///< Bitmask of EAccessKind.
 
-		/// Instruction addresses that form or use this global. Capped: a hot global
-		/// can have tens of thousands of sites and we only need enough to correlate.
-		std::vector<uint64_t> Sites;
-
 		/// Immediates seen shortly before/after a site (MOV/MOVZ/MOVK/CMP). Used to
 		/// spot NumElementsPerChunk without hardcoding an offset or a byte pattern.
-		SmallSet<uint32_t> NearbyConstants;
-
-		/// Displacements this address was reached by, relative to whatever base the
-		/// compiler used. A struct member is reached at several distinct offsets from
-		/// several bases; a scalar pointer is reached at one. Capped, since a hot
-		/// global would otherwise accumulate thousands of entries.
-		SmallSet<int64_t> Offsets;
+		ChunkConstantSet NearbyConstants{};
 
 		/// Access widths in bytes, split narrow (<= 4) vs pointer-width (8). Element
 		/// and chunk counts are 32-bit while the tables themselves are 64-bit, so the
 		/// mix says something about the shape of what lives here.
 		uint32_t NarrowAccesses = 0;
 		uint32_t WideAccesses   = 0;
+
+		/// Instruction addresses that form or use this global, in scan order. Capped:
+		/// a hot global can have tens of thousands of sites and we only need enough to
+		/// correlate.
+		PooledSpan<uint64_t> Sites;
+
+		/// Displacements this address was reached by, relative to whatever base the
+		/// compiler used. A struct member is reached at several distinct offsets from
+		/// several bases; a scalar pointer is reached at one. Capped, since a hot
+		/// global would otherwise accumulate thousands of entries.
+		SortedSpan<int64_t> Offsets;
 
 		/// True when this global was ever reached in the given way.
 		bool HasKind(EAccessKind K) const { return (Kinds & static_cast<uint8_t>(K)) != 0; }
@@ -132,8 +162,48 @@ namespace UEAnalyzerKitty
 		}
 	};
 
-	/// Every candidate global in an image, keyed by address.
-	using AccessMap = std::unordered_map<uint64_t, AccessInfo>;
+	/**
+	 * @brief Every candidate global in an image, ascending by address.
+	 *
+	 * Flat arrays rather than a node-based map: an image yields hundreds of
+	 * thousands of globals, and per-node allocations both cost several times the
+	 * data and stayed resident in the allocator after being freed.
+	 */
+	class AccessMap
+	{
+	public:
+		using Entry = std::pair<uint64_t, AccessInfo>;
+
+		AccessMap() = default;
+		AccessMap(AccessMap&&) noexcept = default;
+		AccessMap& operator=(AccessMap&&) noexcept = default;
+
+		/// Entries point into the pools, so a copy would alias the source's storage.
+		AccessMap(const AccessMap&) = delete;
+		AccessMap& operator=(const AccessMap&) = delete;
+
+		/// @brief The global at exactly Address, or nullptr.
+		const AccessInfo* Find(uint64_t Address) const
+		{
+			const auto It = std::lower_bound(Entries_.begin(), Entries_.end(), Address, [](const Entry& E, uint64_t A)
+			{ return E.first < A; });
+			return (It != Entries_.end() && It->first == Address) ? &It->second : nullptr;
+		}
+
+		size_t size() const { return Entries_.size(); }
+		bool empty() const { return Entries_.empty(); }
+		std::vector<Entry>::const_iterator begin() const { return Entries_.begin(); }
+		std::vector<Entry>::const_iterator end() const { return Entries_.end(); }
+
+	private:
+		friend class AccessMapBuilder;
+
+		std::vector<Entry> Entries_;
+		std::vector<uint64_t> SitePool_;
+		std::vector<int64_t> OffsetPool_;
+	};
+
+	class AccessMapBuilder;
 
 	/**
 	 * @brief Tuning for one harvest pass.
@@ -232,21 +302,10 @@ namespace UEAnalyzerKitty
 		AccessMap ScanFunction(const IMemory* Memory, uint64_t Start, uint64_t End, const HarvestOptions& Options = {}) const;
 
 	private:
-		void ScanRange(const IMemory* Memory, uint64_t Start, uint64_t End, const HarvestOptions& Options, CallGraph* OutCalls);
-
-		/**
-		 * @brief Records one observation of a global.
-		 *
-		 * @param bRecordOffset False for observations that do not read a field, so
-		 *        they cannot add a spurious displacement-0 entry. Whether a global is
-		 *        ever named at +0 is load-bearing: it is what separates a struct base
-		 *        from a field buried inside one, for both the name table and the
-		 *        derived object-array member.
-		 */
-		static void RecordTo(AccessMap& Map, uint64_t Global, EAccessKind Kind, uint64_t Site, const HarvestOptions& Options, int64_t Offset = 0, uint8_t AccessWidth = 0, bool bRecordOffset = true);
+		void ScanRange(const IMemory* Memory, uint64_t Start, uint64_t End, const HarvestOptions& Options, AccessMapBuilder& Out, CallGraph* OutCalls);
 
 		/// Shared walker behind both the whole-image and per-function passes.
-		void Walk(const IMemory* Memory, uint64_t Start, uint64_t End, const HarvestOptions& Options, AccessMap& Out, uint64_t* DecodedOut, CallGraph* OutCalls = nullptr) const;
+		void Walk(const IMemory* Memory, uint64_t Start, uint64_t End, const HarvestOptions& Options, AccessMapBuilder& Out, uint64_t* DecodedOut, CallGraph* OutCalls = nullptr) const;
 
 		AccessMap Accesses_;
 		/// Fetched once in Run(): GetUnrealModule() returns by value, so it must

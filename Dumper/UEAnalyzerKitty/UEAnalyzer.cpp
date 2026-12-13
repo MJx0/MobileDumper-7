@@ -84,7 +84,7 @@ namespace UEAnalyzerKitty
 		FEngineVersionInfo EngineVersion;
 		size_t EngineVersionCandidates = 0;
 
-		std::unordered_map<uint64_t, uint32_t> AccessRank;
+		AccessRankTable AccessRank;
 		uint32_t RankedCount = 0;
 
 		/**
@@ -133,12 +133,14 @@ namespace UEAnalyzerKitty
 				return A.first < B.first;
 			});
 
-			AccessRank.reserve(Ranked.size());
+			// Addresses are unique, so re-sorting by address loses nothing the rank order decided.
 			for (size_t i = 0; i < Ranked.size(); ++i)
-			{
-				AccessRank.emplace(Ranked[i].first, static_cast<uint32_t>(i) + 1u);
-			}
+				Ranked[i].second = static_cast<uint32_t>(i) + 1u;
+			std::sort(Ranked.begin(), Ranked.end(), [](const auto& A, const auto& B)
+			{ return A.first < B.first; });
+
 			RankedCount = static_cast<uint32_t>(Ranked.size());
+			AccessRank  = std::move(Ranked);
 		}
 	};
 
@@ -443,8 +445,7 @@ namespace UEAnalyzerKitty
 			Out.Access.bStored       = Info->HasKind(EAccessKind::Store);
 			Out.Access.Offsets.assign(Info->Offsets.begin(), Info->Offsets.end());
 
-			const auto It   = State_->AccessRank.find(Address);
-			Out.Access.Rank = It == State_->AccessRank.end() ? 0u : It->second;
+			Out.Access.Rank = FindAccessRank(State_->AccessRank, Address);
 		}
 
 		// Every registered target is asked, not only the one a caller had in mind: a
@@ -514,6 +515,28 @@ namespace UEAnalyzerKitty
 		default:
 			return 0;
 		}
+	}
+
+	std::vector<uint64_t> UEAnalyzer::FindReferenceSites(uint64_t Address) const
+	{
+		if (!State_)
+			return {};
+
+		const AccessInfo* Info = State_->Harvester.Find(Address);
+
+		if (!Info)
+			return {};
+
+		return std::vector<uint64_t>(Info->Sites.begin(), Info->Sites.end());
+	}
+
+	uint32_t UEAnalyzer::CountReferences(uint64_t Address) const
+	{
+		if (!State_)
+			return 0;
+
+		const AccessInfo* Info = State_->Harvester.Find(Address);
+		return Info ? Info->Count : 0;
 	}
 
 	const FEngineVersionInfo& UEAnalyzer::GetEngineVersion() const

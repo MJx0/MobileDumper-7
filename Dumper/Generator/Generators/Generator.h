@@ -55,10 +55,13 @@ public:
 	static bool InitInternalSettings(std::string& OutErrorString);
 	static void InitManagers();
 
-	/* Releases UEAnalyzerKitty's heavy scan state. Safe once InitObjects/InitNames are done -
-	 * nothing after them calls Analyzer.Find(), and every result it returns is a self-contained
+	/* Releases UEAnalyzerKitty's heavy scan state. Safe once InitOffsets is done -
+	 * nothing after it queries the analyzer, and every result it returns is a self-contained
 	 * copy, not a view into that state. */
 	static void ReleaseAnalyzer();
+
+	/* Valid until ReleaseAnalyzer, i.e. through InitOffsets; afterwards every query comes back empty. */
+	static const UEAnalyzerKitty::UEAnalyzer& GetAnalyzer() { return Analyzer; }
 
 private:
 	static bool SetupDumperFolder();

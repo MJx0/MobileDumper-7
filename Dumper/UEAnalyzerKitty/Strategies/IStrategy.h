@@ -1,8 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <memory>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../../Memory/IMemory.h"
@@ -75,6 +77,17 @@ namespace UEAnalyzerKitty
 		std::string Why;
 	};
 
+	/// Access-count rank of each plausible global (1 = most referenced), ascending by address.
+	using AccessRankTable = std::vector<std::pair<uint64_t, uint32_t>>;
+
+	/// Rank of one address in Table, or 0 when it was not ranked.
+	inline uint32_t FindAccessRank(const AccessRankTable& Table, uint64_t Address)
+	{
+		const auto It = std::lower_bound(Table.begin(), Table.end(), Address, [](const std::pair<uint64_t, uint32_t>& E, uint64_t A)
+		{ return E.first < A; });
+		return (It != Table.end() && It->first == Address) ? It->second : 0u;
+	}
+
 	/**
 	 * @brief Everything a strategy may look at.
 	 *
@@ -111,19 +124,12 @@ namespace UEAnalyzerKitty
 		 * globals out of roughly 200k, which makes rank one of the most
 		 * discriminating static signals available.
 		 */
-		/// Borrowed, never copied: one entry per plausible global, and a query that
-		/// copied the whole map paid for ~200k nodes before scoring anything.
-		const std::unordered_map<uint64_t, uint32_t>* AccessRank = nullptr;
-		uint32_t RankedCount                                     = 0; ///< How many globals were ranked, for context.
+		/// Borrowed, never copied: one entry per plausible global.
+		const AccessRankTable* AccessRank = nullptr;
+		uint32_t RankedCount              = 0; ///< How many globals were ranked, for context.
 
 		/// Rank of one address, or 0 when it was not ranked.
-		uint32_t RankOf(uint64_t Address) const
-		{
-			if (!AccessRank)
-				return 0u;
-			auto It = AccessRank->find(Address);
-			return It == AccessRank->end() ? 0u : It->second;
-		}
+		uint32_t RankOf(uint64_t Address) const { return AccessRank ? FindAccessRank(*AccessRank, Address) : 0u; }
 
 		ScoringWeights Weights; ///< The scoring model in force for this run.
 

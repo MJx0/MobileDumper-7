@@ -282,8 +282,8 @@ namespace UEAnalyzerKitty
 		if (!Calls_->IsEntry(Entry))
 			Calls_->SnapToEntry(Fn.Start, 0x40, Entry);
 
-		const std::vector<uint64_t>* Callers = Calls_->CallersOf(Entry);
-		if (!Callers || Callers->empty())
+		const std::span<const uint64_t> Callers = Calls_->CallersOf(Entry);
+		if (Callers.empty())
 			return false;
 
 		// Only when the target is a *member* of the recovered object. When the object
@@ -299,7 +299,7 @@ namespace UEAnalyzerKitty
 		// Several callers usually pass the same global; agreement is the check that
 		// the recovered `this` is the engine singleton and not some other instance.
 		std::unordered_map<uint64_t, int> Votes;
-		for (uint64_t Call : *Callers)
+		for (uint64_t Call : Callers)
 		{
 			const FunctionBounds CallerFn = Boundary.Find(Call);
 			if (!CallerFn.IsValid())
@@ -347,12 +347,12 @@ namespace UEAnalyzerKitty
 		if (Depth > kMaxDepth || !Calls_)
 			return;
 
-		const std::vector<uint64_t>* Callers = Calls_->CallersOf(Entry);
-		if (!Callers)
+		const std::span<const uint64_t> Callers = Calls_->CallersOf(Entry);
+		if (Callers.empty())
 			return;
 
 		FunctionBoundary Boundary(Memory_, Module_, Arch_);
-		for (uint64_t Call : *Callers)
+		for (uint64_t Call : Callers)
 		{
 			const FunctionBounds CallerFn = Boundary.Find(Call);
 			if (!CallerFn.IsValid())

@@ -258,6 +258,21 @@ namespace UEAnalyzerKitty
 		AddressExplanation Explain(uint64_t Address) const;
 
 		/**
+		 * @brief Code sites the harvest recorded computing or accessing @p Address, ascending.
+		 *
+		 * Covers string literals too, so code can be located by a message it references.
+		 * Empty when nothing references the address or the analyzer holds no harvest.
+		 */
+		std::vector<uint64_t> FindReferenceSites(uint64_t Address) const;
+
+		/**
+		 * @brief Number of times the harvest saw code compute or access @p Address.
+		 *
+		 * Uncapped, unlike FindReferenceSites. 0 when nothing references the address or the analyzer holds no harvest.
+		 */
+		uint32_t CountReferences(uint64_t Address) const;
+
+		/**
 		 * @brief Whether this build's TCHAR is char16_t or a 4-byte wchar_t.
 		 *
 		 * Measured from the engine's own string literals, never inferred from a

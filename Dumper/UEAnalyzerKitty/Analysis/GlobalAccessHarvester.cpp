@@ -1,11 +1,14 @@
 #include "GlobalAccessHarvester.h"
 
+#include <algorithm>
 #include <vector>
 
 #include "../../Architecture/IArchDecoder.h"
 #include "../../Memory/IMemory.h"
 #include "../../Utils/Utils.h"
 
+#include "../Core/AddressIndex.h"
+#include "../Core/ChunkedArray.h"
 #include "CallGraph.h"
 #include "CodeWindow.h"
 
@@ -25,7 +28,256 @@ namespace UEAnalyzerKitty
 			bool bPageBase = false;
 		};
 
+		/**
+		 * @brief A small set of scalars kept as a sorted vector.
+		 *
+		 * Holds the offsets of the few globals reached at more than one; footprint
+		 * matters more than speed, and a hash set paid a bucket array plus a node each.
+		 */
+		template <typename T>
+		class SmallSet
+		{
+		public:
+			/// @brief Inserts Value if absent. @return true when it was added.
+			bool insert(T Value)
+			{
+				const auto At = std::lower_bound(Values_.begin(), Values_.end(), Value);
+				if (At != Values_.end() && *At == Value)
+					return false;
+				Values_.insert(At, Value);
+				return true;
+			}
+
+			size_t size() const { return Values_.size(); }
+
+			/// Ascending iteration.
+			typename std::vector<T>::const_iterator begin() const { return Values_.begin(); }
+			typename std::vector<T>::const_iterator end() const { return Values_.end(); }
+
+		private:
+			std::vector<T> Values_;
+		};
+
 	} // namespace
+
+	/**
+	 * @brief Collects observations during a walk, then packs them into an AccessMap.
+	 *
+	 * Observations go into append-only logs and a flat record per global, keyed by
+	 * an open-addressing index; Finalize sorts by address and copies each global's
+	 * sites and offsets into one shared pool.
+	 */
+	class AccessMapBuilder
+	{
+	public:
+		explicit AccessMapBuilder(const HarvestOptions& Options)
+		    : MaxSites_(Options.MaxSitesPerGlobal),
+		      MaxOffsets_(Options.MaxOffsetsPerGlobal)
+		{
+		}
+
+		/**
+		 * @brief Records one observation of a global.
+		 *
+		 * @param bRecordOffset False for observations that do not read a field, so
+		 *        they cannot add a spurious displacement-0 entry. Whether a global is
+		 *        ever named at +0 is load-bearing: it is what separates a struct base
+		 *        from a field buried inside one, for both the name table and the
+		 *        derived object-array member.
+		 */
+		void Record(uint64_t Global, EAccessKind Kind, uint64_t Site, int64_t Offset = 0, uint8_t AccessWidth = 0, bool bRecordOffset = true)
+		{
+			bool bInserted       = false;
+			const uint32_t Index = Index_.FindOrInsert(Global, static_cast<uint32_t>(Records_.size()), bInserted);
+			if (bInserted)
+			{
+				FRecord New;
+				New.Address         = Global;
+				New.FirstOffset     = 0;
+				New.Count           = 0;
+				New.NarrowAccesses  = 0;
+				New.WideAccesses    = 0;
+				New.SiteCount       = 0;
+				New.OffsetOverflow  = 0;
+				New.Kinds           = 0;
+				New.NearbyConstants = ChunkConstantSet{};
+				New.OffsetState     = EOffsetState::None;
+				Records_.push_back(New);
+			}
+
+			FRecord& Info = Records_[Index];
+			++Info.Count;
+			Info.Kinds |= static_cast<uint8_t>(Kind);
+			if (Info.SiteCount < MaxSites_)
+			{
+				SiteOwners_.push_back(Index);
+				SiteAddresses_.push_back(Site);
+				++Info.SiteCount;
+			}
+			if (bRecordOffset)
+				AddOffset(Info, Offset);
+			if (AccessWidth)
+			{
+				// "Wide" means pointer-width for the image being analysed, which is why
+				// the tool is built at the image's width: on a 32-bit target a pointer
+				// load is 4 bytes, and comparing against a fixed 8 would file every
+				// pointer field under NarrowAccesses.
+				if (AccessWidth >= sizeof(uintptr_t))
+					++Info.WideAccesses;
+				else
+					++Info.NarrowAccesses;
+			}
+		}
+
+		/// @brief Notes a chunk-size constant near Global, when Global is already known.
+		void AttachConstant(uint64_t Global, uint32_t Value)
+		{
+			const uint32_t Index = Index_.Find(Global);
+			if (Index != AddressIndex::kNone)
+				Records_[Index].NearbyConstants.insert(Value);
+		}
+
+		/// @brief Packs everything recorded into an AccessMap and frees the working storage.
+		AccessMap Finalize()
+		{
+			AccessMap Out;
+			Index_.Release();
+
+			const size_t Count = Records_.size();
+
+			std::vector<uint32_t> Order(Count);
+			for (size_t i = 0; i < Count; ++i)
+				Order[i] = static_cast<uint32_t>(i);
+			std::sort(Order.begin(), Order.end(), [this](uint32_t A, uint32_t B)
+			{ return Records_[A].Address < Records_[B].Address; });
+
+			// Sites: each global gets a contiguous run in address order, filled in log
+			// order so a global's own sites keep the order they were observed in.
+			std::vector<size_t> Cursor(Count);
+			size_t TotalSites = 0;
+			for (const uint32_t Index : Order)
+			{
+				Cursor[Index] = TotalSites;
+				TotalSites += Records_[Index].SiteCount;
+			}
+
+			Out.SitePool_.resize(TotalSites);
+			for (size_t i = 0; i < SiteOwners_.size(); ++i)
+				Out.SitePool_[Cursor[SiteOwners_[i]]++] = SiteAddresses_[i];
+			SiteOwners_.Release();
+			SiteAddresses_.Release();
+
+			size_t TotalOffsets = 0;
+			for (size_t i = 0; i < Count; ++i)
+				TotalOffsets += OffsetCount(Records_[i]);
+			Out.OffsetPool_.reserve(TotalOffsets);
+
+			Out.Entries_.reserve(Count);
+			size_t SiteStart = 0;
+			for (const uint32_t Index : Order)
+			{
+				const FRecord& Rec = Records_[Index];
+
+				const size_t OffsetStart = Out.OffsetPool_.size();
+				if (Rec.OffsetState == EOffsetState::One)
+					Out.OffsetPool_.push_back(Rec.FirstOffset);
+				else if (Rec.OffsetState == EOffsetState::Many)
+					Out.OffsetPool_.insert(Out.OffsetPool_.end(), OffsetOverflow_[Rec.OffsetOverflow].begin(), OffsetOverflow_[Rec.OffsetOverflow].end());
+
+				AccessInfo Info;
+				Info.Count           = Rec.Count;
+				Info.Kinds           = Rec.Kinds;
+				Info.NearbyConstants = Rec.NearbyConstants;
+				Info.NarrowAccesses  = Rec.NarrowAccesses;
+				Info.WideAccesses    = Rec.WideAccesses;
+				// Both pools are fully sized above, so these pointers stay valid.
+				Info.Sites   = PooledSpan<uint64_t>(Out.SitePool_.data() + SiteStart, Rec.SiteCount);
+				Info.Offsets = SortedSpan<int64_t>(Out.OffsetPool_.data() + OffsetStart, Out.OffsetPool_.size() - OffsetStart);
+				SiteStart += Rec.SiteCount;
+
+				Out.Entries_.emplace_back(Rec.Address, Info);
+			}
+
+			Records_.Release();
+			OffsetOverflow_ = {};
+			return Out;
+		}
+
+	private:
+		enum class EOffsetState : uint8_t
+		{
+			None,
+			One,  ///< The only offset is FirstOffset.
+			Many, ///< The offsets live in OffsetOverflow_[OffsetOverflow].
+		};
+
+		/// Trivially constructible so ChunkedArray can leave unused slots untouched.
+		struct FRecord
+		{
+			uint64_t Address;
+			int64_t FirstOffset;
+			uint32_t Count;
+			uint32_t NarrowAccesses;
+			uint32_t WideAccesses;
+			uint32_t SiteCount;
+			uint32_t OffsetOverflow;
+			uint8_t Kinds;
+			ChunkConstantSet NearbyConstants;
+			EOffsetState OffsetState;
+		};
+
+		size_t OffsetCount(const FRecord& Rec) const
+		{
+			switch (Rec.OffsetState)
+			{
+			case EOffsetState::One:
+				return 1;
+			case EOffsetState::Many:
+				return OffsetOverflow_[Rec.OffsetOverflow].size();
+			default:
+				return 0;
+			}
+		}
+
+		/// Same rule as a capped set: a new distinct value is kept only while below the cap.
+		void AddOffset(FRecord& Rec, int64_t Offset)
+		{
+			if (OffsetCount(Rec) >= MaxOffsets_)
+				return;
+
+			switch (Rec.OffsetState)
+			{
+			case EOffsetState::None:
+				Rec.FirstOffset = Offset;
+				Rec.OffsetState = EOffsetState::One;
+				break;
+
+			case EOffsetState::One:
+				if (Offset == Rec.FirstOffset)
+					break;
+				// Most globals are reached at a single offset, so only the rest pay for a set.
+				Rec.OffsetOverflow = static_cast<uint32_t>(OffsetOverflow_.size());
+				OffsetOverflow_.emplace_back();
+				OffsetOverflow_.back().insert(Rec.FirstOffset);
+				OffsetOverflow_.back().insert(Offset);
+				Rec.OffsetState = EOffsetState::Many;
+				break;
+
+			case EOffsetState::Many:
+				OffsetOverflow_[Rec.OffsetOverflow].insert(Offset);
+				break;
+			}
+		}
+
+		uint32_t MaxSites_   = 0;
+		uint32_t MaxOffsets_ = 0;
+
+		AddressIndex Index_;
+		ChunkedArray<FRecord> Records_;
+		ChunkedArray<uint32_t> SiteOwners_;
+		ChunkedArray<uint64_t> SiteAddresses_;
+		std::vector<SmallSet<int64_t>> OffsetOverflow_;
+	};
 
 	GlobalAccessHarvester::GlobalAccessHarvester()                                            = default;
 	GlobalAccessHarvester::~GlobalAccessHarvester()                                           = default;
@@ -34,45 +286,20 @@ namespace UEAnalyzerKitty
 
 	const AccessInfo* GlobalAccessHarvester::Find(uint64_t Address) const
 	{
-		auto It = Accesses_.find(Address);
-		return It == Accesses_.end() ? nullptr : &It->second;
-	}
-
-	void GlobalAccessHarvester::RecordTo(AccessMap& Map, uint64_t Global, EAccessKind Kind, uint64_t Site, const HarvestOptions& Options, int64_t Offset, uint8_t AccessWidth, bool bRecordOffset)
-	{
-		AccessInfo& Info = Map[Global];
-		++Info.Count;
-		Info.Kinds |= static_cast<uint8_t>(Kind);
-		if (Info.Sites.size() < Options.MaxSitesPerGlobal)
-			Info.Sites.push_back(Site);
-		if (bRecordOffset && Info.Offsets.size() < Options.MaxOffsetsPerGlobal)
-			Info.Offsets.insert(Offset);
-		if (AccessWidth)
-		{
-			// "Wide" means pointer-width for the image being analysed, which is why
-			// the tool is built at the image's width: on a 32-bit target a pointer
-			// load is 4 bytes, and comparing against a fixed 8 would file every
-			// pointer field under NarrowAccesses.
-			if (AccessWidth >= sizeof(uintptr_t))
-				++Info.WideAccesses;
-			else
-				++Info.NarrowAccesses;
-		}
+		return Accesses_.Find(Address);
 	}
 
 	bool GlobalAccessHarvester::Run(IMemory* Memory, const IArchDecoder* Arch, const HarvestOptions& Options, CallGraph* OutCalls)
 	{
-		Accesses_.clear();
-		// An image yields ~200k entries (see the class doc comment); reserving avoids repeated
-		// full rehashes on the way up from empty. Iteration order never matters here (every
-		// consumer sorts what it pulls out), so the hint has no observable effect on output.
-		Accesses_.reserve(200'000);
-		Decoded_ = 0;
+		Accesses_ = AccessMap{};
+		Decoded_  = 0;
 
 		Module_ = Memory->GetUnrealModule();
 		Arch_   = Arch;
 		if (!Arch_)
 			return false;
+
+		AccessMapBuilder Builder(Options);
 
 		// Permissions, not names: "executable" is the portable way to say "code".
 		// The scan runs to the region end and CodeWindow stops it wherever the bytes
@@ -81,25 +308,29 @@ namespace UEAnalyzerKitty
 		{
 			if (!Seg.IsExecutable() || Seg.GetSize() == 0)
 				continue;
-			ScanRange(Memory, Seg.GetStart(), Seg.GetEnd(), Options, OutCalls);
+			ScanRange(Memory, Seg.GetStart(), Seg.GetEnd(), Options, Builder, OutCalls);
 		}
+
+		if (OutCalls)
+			OutCalls->Finalize();
+		Accesses_ = Builder.Finalize();
 		return true;
 	}
 
-	void GlobalAccessHarvester::ScanRange(const IMemory* Memory, uint64_t Start, uint64_t End, const HarvestOptions& Options, CallGraph* OutCalls)
+	void GlobalAccessHarvester::ScanRange(const IMemory* Memory, uint64_t Start, uint64_t End, const HarvestOptions& Options, AccessMapBuilder& Out, CallGraph* OutCalls)
 	{
-		Walk(Memory, Start, End, Options, Accesses_, &Decoded_, OutCalls);
+		Walk(Memory, Start, End, Options, Out, &Decoded_, OutCalls);
 	}
 
 	AccessMap GlobalAccessHarvester::ScanFunction(const IMemory* Memory, uint64_t Start, uint64_t End, const HarvestOptions& Options) const
 	{
-		AccessMap Local;
+		AccessMapBuilder Local(Options);
 		if (Arch_)
 			Walk(Memory, Start, End, Options, Local, nullptr);
-		return Local;
+		return Local.Finalize();
 	}
 
-	void GlobalAccessHarvester::Walk(const IMemory* Memory, uint64_t Start, uint64_t End, const HarvestOptions& Options, AccessMap& Out, uint64_t* DecodedOut, CallGraph* OutCalls) const
+	void GlobalAccessHarvester::Walk(const IMemory* Memory, uint64_t Start, uint64_t End, const HarvestOptions& Options, AccessMapBuilder& Out, uint64_t* DecodedOut, CallGraph* OutCalls) const
 	{
 		// Dereferenced once into a reference: Walk decodes millions of instructions
 		// and every one of them asks the decoder something.
@@ -143,9 +374,7 @@ namespace UEAnalyzerKitty
 
 		auto Attach = [&](uint64_t Global, uint32_t Value)
 		{
-			auto It = Out.find(Global);
-			if (It != Out.end())
-				It->second.NearbyConstants.insert(Value);
+			Out.AttachConstant(Global, Value);
 		};
 
 		auto PushConst = [&](uint32_t V, uint64_t Index)
@@ -248,7 +477,7 @@ namespace UEAnalyzerKitty
 					// still needs a completing add or load.
 					if (Insn.bExactAddress && AcceptTarget(Insn.Value))
 					{
-						RecordTo(Out, Insn.Value, EAccessKind::AddressTaken, Addr, Options);
+						Out.Record(Insn.Value, EAccessKind::AddressTaken, Addr);
 						PushGlobal(Insn.Value, Index);
 					}
 				}
@@ -288,7 +517,7 @@ namespace UEAnalyzerKitty
 						Regs[Dest].bPageBase = false;
 						if (AcceptTarget(G))
 						{
-							RecordTo(Out, G, EAccessKind::AddressTaken, Addr, Options);
+							Out.Record(G, EAccessKind::AddressTaken, Addr);
 							PushGlobal(G, Index);
 						}
 					}
@@ -323,7 +552,7 @@ namespace UEAnalyzerKitty
 					const bool bFieldOffset = !Regs[Src].bPageBase;
 					if (AcceptTarget(G))
 					{
-						RecordTo(Out, G, bLoad ? EAccessKind::Load : EAccessKind::Store, Addr, Options, Insn.Offset, Insn.AccessWidth, bFieldOffset);
+						Out.Record(G, bLoad ? EAccessKind::Load : EAccessKind::Store, Addr, Insn.Offset, Insn.AccessWidth, bFieldOffset);
 						PushGlobal(G, Index);
 					}
 
@@ -361,10 +590,10 @@ namespace UEAnalyzerKitty
 							// verifies" rule.
 							if (AcceptTarget(Pointee))
 							{
-								RecordTo(Out, Pointee, EAccessKind::IndirectBase, Addr, Options,
-								         /*Offset=*/0,
-								         /*AccessWidth=*/0,
-								         /*bRecordOffset=*/false);
+								Out.Record(Pointee, EAccessKind::IndirectBase, Addr,
+								           /*Offset=*/0,
+								           /*AccessWidth=*/0,
+								           /*bRecordOffset=*/false);
 								PushGlobal(Pointee, Index);
 							}
 						}

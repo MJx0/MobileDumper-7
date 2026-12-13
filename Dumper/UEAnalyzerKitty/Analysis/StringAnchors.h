@@ -115,11 +115,11 @@ namespace UEAnalyzerKitty
 		 * near site contributes the weight of the best anchor it is near, rather than
 		 * a flat 1. Identical to the unweighted form when every weight is 1.
 		 */
-		static float AnchorProximity(const std::vector<uint64_t>& Sites,
+		static float AnchorProximity(std::span<const uint64_t> Sites,
 		                             const std::vector<WeightedSites>& ByAnchor,
 		                             uint64_t Window = 0x4000);
 
-		static float AnchorProximity(const std::vector<uint64_t>& Sites,
+		static float AnchorProximity(std::span<const uint64_t> Sites,
 		                             const std::vector<uint64_t>& SortedAnchorSites,
 		                             uint64_t Window = 0x4000);
 

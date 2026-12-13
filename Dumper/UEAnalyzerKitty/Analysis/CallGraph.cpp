@@ -1,5 +1,6 @@
 #include "CallGraph.h"
 
+#include <algorithm>
 #include <vector>
 
 #include "../../Architecture/IArchDecoder.h"
@@ -48,6 +49,69 @@ namespace UEAnalyzerKitty
 				AddEdge(Insn.Value, At);
 			}
 		}
+
+		Finalize();
+	}
+
+	void CallGraph::Finalize()
+	{
+		if (PendingEdgeSite_.empty())
+			return;
+
+		std::vector<uint64_t> Merged;
+		Merged.reserve(Callees_.size() + PendingCallees_.size());
+		Merged.insert(Merged.end(), Callees_.begin(), Callees_.end());
+		Merged.insert(Merged.end(), PendingCallees_.begin(), PendingCallees_.end());
+		std::sort(Merged.begin(), Merged.end());
+		Merged.erase(std::unique(Merged.begin(), Merged.end()), Merged.end());
+
+		const auto RowOf = [&Merged](uint64_t Callee)
+		{ return static_cast<size_t>(std::lower_bound(Merged.begin(), Merged.end(), Callee) - Merged.begin()); };
+
+		std::vector<size_t> PendingRow(PendingCallees_.size());
+		for (size_t i = 0; i < PendingCallees_.size(); ++i)
+			PendingRow[i] = RowOf(PendingCallees_[i]);
+
+		std::vector<size_t> Starts(Merged.size() + 1, 0);
+		for (size_t Row = 0; Row < Callees_.size(); ++Row)
+			Starts[RowOf(Callees_[Row]) + 1] += Starts_[Row + 1] - Starts_[Row];
+		PendingEdgeCallee_.ForEach([&](uint32_t Index)
+		{ ++Starts[PendingRow[Index] + 1]; });
+		for (size_t Row = 0; Row < Merged.size(); ++Row)
+			Starts[Row + 1] += Starts[Row];
+
+		// Edges already finalized go first, so each callee keeps the order its sites were added in.
+		std::vector<uint64_t> Sites(Starts.back());
+		std::vector<size_t> Cursor(Starts.begin(), Starts.end() - 1);
+		for (size_t Row = 0; Row < Callees_.size(); ++Row)
+		{
+			size_t& At = Cursor[RowOf(Callees_[Row])];
+			for (size_t i = Starts_[Row]; i < Starts_[Row + 1]; ++i)
+				Sites[At++] = Sites_[i];
+		}
+		for (size_t i = 0; i < PendingEdgeSite_.size(); ++i)
+			Sites[Cursor[PendingRow[PendingEdgeCallee_[i]]]++] = PendingEdgeSite_[i];
+
+		Callees_ = std::move(Merged);
+		Starts_  = std::move(Starts);
+		Sites_   = std::move(Sites);
+
+		PendingIndex_.Release();
+		PendingCallees_ = {};
+		PendingEdgeCallee_.Release();
+		PendingEdgeSite_.Release();
+	}
+
+	void CallGraph::Clear()
+	{
+		Callees_ = {};
+		Starts_  = {};
+		Sites_   = {};
+		PendingIndex_.Release();
+		PendingCallees_ = {};
+		PendingEdgeCallee_.Release();
+		PendingEdgeSite_.Release();
+		Edges_ = 0;
 	}
 
 	bool CallGraph::SnapToEntry(uint64_t Address, uint64_t Window, uint64_t& OutEntry) const
@@ -56,7 +120,7 @@ namespace UEAnalyzerKitty
 		// than maintaining a sorted index.
 		for (uint64_t At = Address; At + Window >= Address; At -= 4)
 		{
-			if (Callers_.count(At))
+			if (IsEntry(At))
 			{
 				OutEntry = At;
 				return true;
@@ -67,10 +131,14 @@ namespace UEAnalyzerKitty
 		return false;
 	}
 
-	const std::vector<uint64_t>* CallGraph::CallersOf(uint64_t Callee) const
+	std::span<const uint64_t> CallGraph::CallersOf(uint64_t Callee) const
 	{
-		auto It = Callers_.find(Callee);
-		return It == Callers_.end() ? nullptr : &It->second;
+		const auto It = std::lower_bound(Callees_.begin(), Callees_.end(), Callee);
+		if (It == Callees_.end() || *It != Callee)
+			return {};
+
+		const size_t Row = static_cast<size_t>(It - Callees_.begin());
+		return {Sites_.data() + Starts_[Row], Starts_[Row + 1] - Starts_[Row]};
 	}
 
 	bool CallGraph::ResolveArgumentAtCall(const IMemory* Memory, const ModuleInfo& Module, const IArchDecoder& Arch, uint64_t CallerStart, uint64_t CallSite, int ArgReg, uint64_t& OutValue, int* OutAliasOfParam)

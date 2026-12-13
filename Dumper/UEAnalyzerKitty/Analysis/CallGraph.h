@@ -1,10 +1,13 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
-#include <unordered_map>
+#include <span>
 #include <vector>
 
 #include "../../Memory/IMemory.h"
+#include "../Core/AddressIndex.h"
+#include "../Core/ChunkedArray.h"
 
 class IArchDecoder;
 
@@ -29,26 +32,31 @@ namespace UEAnalyzerKitty
 		/// edges during its own sweep, so the image is decoded once rather than twice.
 		void Build(IMemory* Memory, const IArchDecoder& Arch);
 
-		/// @brief Records one call edge. Callers must add sites ascending per callee.
+		/// @brief Records one call edge. Queries see it only after Finalize().
 		void AddEdge(uint64_t Callee, uint64_t Site)
 		{
-			Callers_[Callee].push_back(Site);
+			bool bInserted       = false;
+			const uint32_t Index = PendingIndex_.FindOrInsert(Callee, static_cast<uint32_t>(PendingCallees_.size()), bInserted);
+			if (bInserted)
+				PendingCallees_.push_back(Callee);
+
+			PendingEdgeCallee_.push_back(Index);
+			PendingEdgeSite_.push_back(Site);
 			++Edges_;
 		}
 
+		/// @brief Makes every edge added so far queryable; each callee keeps its sites in the order they were added.
+		void Finalize();
+
 		/// @brief Drops every recorded edge.
-		void Clear()
-		{
-			Callers_.clear();
-			Edges_ = 0;
-		}
+		void Clear();
 
 		/// Addresses of instructions that call Callee, empty when none.
-		const std::vector<uint64_t>* CallersOf(uint64_t Callee) const;
+		std::span<const uint64_t> CallersOf(uint64_t Callee) const;
 
 		/// True when some instruction calls this exact address, i.e. it is a real
 		/// function entry. More reliable than any prologue heuristic.
-		bool IsEntry(uint64_t Address) const { return Callers_.count(Address) != 0; }
+		bool IsEntry(uint64_t Address) const { return std::binary_search(Callees_.begin(), Callees_.end(), Address); }
 
 		/**
 		 * @brief Nearest known entry at or below Address, within Window bytes.
@@ -85,7 +93,17 @@ namespace UEAnalyzerKitty
 		static bool ResolveArgumentAtCall(const IMemory* Memory, const ModuleInfo& Module, const IArchDecoder& Arch, uint64_t CallerStart, uint64_t CallSite, int ArgReg, uint64_t& OutValue, int* OutAliasOfParam = nullptr);
 
 	private:
-		std::unordered_map<uint64_t, std::vector<uint64_t>> Callers_;
+		/// Compressed rows: the callers of Callees_[i] are Sites_[Starts_[i] .. Starts_[i + 1]).
+		std::vector<uint64_t> Callees_; ///< Ascending.
+		std::vector<size_t> Starts_;
+		std::vector<uint64_t> Sites_;
+
+		/// Edges added since the last Finalize(), as an index into PendingCallees_ plus the call site.
+		AddressIndex PendingIndex_;
+		std::vector<uint64_t> PendingCallees_;
+		ChunkedArray<uint32_t> PendingEdgeCallee_;
+		ChunkedArray<uint64_t> PendingEdgeSite_;
+
 		size_t Edges_ = 0;
 	};
 

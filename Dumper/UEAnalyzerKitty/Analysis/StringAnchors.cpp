@@ -110,7 +110,7 @@ namespace UEAnalyzerKitty
 		return Out;
 	}
 
-	float StringAnchors::AnchorProximity(const std::vector<uint64_t>& Sites,
+	float StringAnchors::AnchorProximity(std::span<const uint64_t> Sites,
 	                                     const std::vector<WeightedSites>& ByAnchor,
 	                                     uint64_t Window)
 	{
@@ -157,7 +157,7 @@ namespace UEAnalyzerKitty
 		return Sites;
 	}
 
-	float StringAnchors::AnchorProximity(const std::vector<uint64_t>& Sites,
+	float StringAnchors::AnchorProximity(std::span<const uint64_t> Sites,
 	                                     const std::vector<uint64_t>& Sorted,
 	                                     uint64_t Window)
 	{
