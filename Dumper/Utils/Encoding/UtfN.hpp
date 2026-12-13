@@ -785,6 +785,13 @@ namespace UtfN
 
 			const int CharCodepointCount = GetUtf8CharLenght(static_cast<utf_cp8_t>(*this->NextCharStartIterator));
 
+			// A stray continuation byte has no length; skip it alone, otherwise the iterator never advances.
+			if (CharCodepointCount == 0)
+			{
+				this->NextCharStartIterator++;
+				return;
+			}
+
 			for (int i = 0; i < CharCodepointCount; i++)
 			{
 				// The least character ended abruptly

@@ -1,5 +1,7 @@
 #include "HashStringTable.h"
 
+#include <string_view>
+
 #include "../Utils/Logger.h"
 
 #ifdef _MSC_VER
@@ -169,8 +171,11 @@ inline std::pair<HashStringTableIndex, bool> HashStringTable::FindOrAdd(const Ch
 
 	if (!Str || Length <= 0 || Length > StringEntry::MaxStringLength)
 	{
-		MD7::Globals::GLogger.FmtWrite(ELogLevel::Warning, "HashStringTable: Error on line {{{:d}}}: {}\n", __LINE__, !Str ? "!Str" : Length <= 0 ? "Length <= 0"
-		                                                                                                                            : "Length > MaxStringLength");
+		if (!Str || Length <= 0)
+			MD7::Globals::GLogger.FmtWrite(ELogLevel::Warning, "HashStringTable::FindOrAdd: Rejected an empty name, callers must not pass one.\n");
+		else
+			MD7::Globals::GLogger.FmtWrite(ELogLevel::Warning, "HashStringTable::FindOrAdd: Rejected a {}-character name (limit {}): \"{}...\"\n", Length, StringEntry::MaxStringLength, std::string_view(Str, 64));
+
 		return {HashStringTableIndex::FromInt(-1), false};
 	}
 

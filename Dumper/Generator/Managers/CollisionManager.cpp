@@ -1,5 +1,7 @@
 #include "CollisionManager.h"
 
+#include "../../Engine/Unreal/NameArray.h"
+#include "../../Memory/IMemory.h"
 #include "../../Utils/Logger.h"
 
 NameInfo::NameInfo(HashStringTableIndex NameIdx, ECollisionType CurrentType)
@@ -297,7 +299,36 @@ void CollisionManager::AddStructToNameContainer(UEStruct Struct, bool bIsStruct,
 
 	auto AddToContainerAndTranslationMap = [&](auto Member, ECollisionType CollisionType, bool bIsStruct, UEFunction Func = nullptr) -> void
 	{
-		const uint64 Index = AddNameToContainer(StructNames, Struct, MemberNames.FindOrAdd(Member.GetValidName()), CollisionType, bIsStruct, Func);
+		std::string Name = Member.GetValidName();
+
+		// An unreadable FName decodes as empty, which the string table cannot index.
+		if (Name.empty())
+		{
+			const char* Kind = CollisionType == ECollisionType::FunctionName ? "Function" : CollisionType == ECollisionType::ParameterName ? "Parameter" : "Property";
+			Name             = std::string("Unnamed") + Kind;
+
+			// The entry's raw bytes show whether the header, the length or the string storage is at fault.
+			const int32 CompIdx       = Member.GetFName().GetCompIdx();
+			const uintptr_t EntryAddr = reinterpret_cast<uintptr_t>(NameArray::GetNameEntry(CompIdx).GetAddress());
+
+			uint8 EntryBytes[16] = {};
+			const size_t NumRead = EntryAddr ? MD7::Globals::GMemory->ReadBytes(EntryAddr, EntryBytes, sizeof(EntryBytes)) : 0;
+
+			std::string EntryHex;
+			for (size_t i = 0; i < NumRead; i++)
+				EntryHex += fmt::format("{:02X}", EntryBytes[i]);
+
+			MD7::Globals::GLogger.FmtWrite(ELogLevel::Warning, "AddStructToNameContainer: {} 0x{:X} in {} has an unreadable name (FName index 0x{:X}, entry 0x{:X} [{}]), emitting it as {}.\n",
+			                               Kind,
+			                               reinterpret_cast<uintptr_t>(Member.GetAddress()),
+			                               Func ? Func.GetFullName() : Struct.GetFullName(),
+			                               static_cast<uint32>(CompIdx),
+			                               EntryAddr,
+			                               EntryHex,
+			                               Name);
+		}
+
+		const uint64 Index = AddNameToContainer(StructNames, Struct, MemberNames.FindOrAdd(Name), CollisionType, bIsStruct, Func);
 
 		(void)TranslationMap.emplace(KeyFunctions::GetKeyForCollisionInfo(Struct, Member), Index);
 	};
