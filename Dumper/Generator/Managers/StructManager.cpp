@@ -41,6 +41,11 @@ int32 StructInfoHandle::GetAlignment() const
 	return Info->Alignment;
 }
 
+bool StructInfoHandle::IsPacked() const
+{
+	return Info->bIsPacked;
+}
+
 bool StructInfoHandle::ShouldUseExplicitAlignment() const
 {
 	return Info->bUseExplicitAlignment;
@@ -261,6 +266,13 @@ void StructManager::InitAlignmentsAndNames()
 			NewOrExistingInfo.bUseExplicitAlignment = false;
 			NewOrExistingInfo.Alignment             = DefaultClassAlignment;
 		}
+		else if (!ObjAsStruct.IsA(EClassCastFlags::Class) && MinAlignment >= 0x1 && MinAlignment < HighestMemberAlignment && (MinAlignment & (MinAlignment - 1)) == 0)
+		{
+			// The engine reports less than the members need only for a natively packed type, e.g. alignof()==1 with an int32 inside.
+			NewOrExistingInfo.bUseExplicitAlignment = false;
+			NewOrExistingInfo.bIsPacked             = true;
+			NewOrExistingInfo.Alignment             = MinAlignment;
+		}
 		else
 		{
 			NewOrExistingInfo.bUseExplicitAlignment = MinAlignment > HighestMemberAlignment;
@@ -269,6 +281,24 @@ void StructManager::InitAlignmentsAndNames()
 
 		if (bHasProvenSafeSize)
 			NewOrExistingInfo.Size = CappedSize;
+	}
+
+	{
+		int32 NumPacked = 0;
+		UEStruct FirstPacked;
+
+		for (UEStruct ObjAsStruct : AllStructs)
+		{
+			if (!StructInfoOverrides[ObjAsStruct.GetIndex()].bIsPacked)
+				continue;
+
+			if (NumPacked++ == 0)
+				FirstPacked = ObjAsStruct;
+		}
+
+		if (NumPacked > 0)
+			MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitAlignmentsAndNames: {} struct(s) are packed in the game's code (aligned below what their members need) and are generated with #pragma pack, e.g. {} aligned to {} byte(s).\n",
+			                               NumPacked, FirstPacked.GetCppName(), StructInfoOverrides[FirstPacked.GetIndex()].Alignment);
 	}
 
 	// Second pass: Fix alignments based on super classes (reuse cached list)

@@ -46,6 +46,7 @@ public:
 	int32 GetUnalignedSize() const;
 
 	bool ShouldUseExplicitAlignment() const;
+	bool IsPacked() const;
 	bool HasReusedTrailingPadding() const;
 	bool IsFinal() const;
 

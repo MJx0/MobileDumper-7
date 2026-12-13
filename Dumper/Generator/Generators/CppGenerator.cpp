@@ -37,42 +37,6 @@ inline std::string GetTypeFromSize(uint8 Size, bool bIsSigned = false)
 	}
 }
 
-int32 CppGenerator::FindFreeOffset(const std::vector<PredefinedMember>& Properties, int32 Size, int32 Alignment)
-{
-	std::vector<std::pair<int32, int32>> Ranges;
-
-	for (const auto& Property : Properties)
-	{
-		if (Property.bIsStatic || Property.bIsZeroSizeMember)
-			continue;
-
-		int32 Start = Property.Offset;
-		int32 End   = Property.Offset + Property.Size * Property.ArrayDim;
-
-		Ranges.emplace_back(Start, End);
-	}
-
-	std::sort(Ranges.begin(), Ranges.end());
-
-	int32 Offset = 0;
-
-	for (const auto& [Start, End] : Ranges)
-	{
-		// Align candidate offset.
-		Offset = (Offset + Alignment - 1) & ~(Alignment - 1);
-
-		// Fits before this member.
-		if (Offset + Size <= Start)
-			return Offset;
-
-		// Move past this member.
-		Offset = std::max(Offset, End);
-	}
-
-	// Align the offset after the last member.
-	return (Offset + Alignment - 1) & ~(Alignment - 1);
-}
-
 std::string CppGenerator::MakeMemberString(
     const std::string& Type,
     const std::string& Name,
@@ -544,14 +508,16 @@ std::string CppGenerator::GenerateSingleFunction(const FunctionWrapper& Func, co
 		}
 		else
 		{
-			if (PInfo.Type.ends_with('*'))
+			/*if (PInfo.Type.ends_with('*'))
 			{
 				ParamAssignments += fmt::format("\t*reinterpret_cast<{0}void**>(&Parms.{1}) = reinterpret_cast<{0}void*>({1});\n", PInfo.Type.starts_with("const ") ? "const " : "", PInfo.Name);
 			}
 			else
 			{
 				ParamAssignments += PInfo.bIsMoveParam ? fmt::format("\tParms.{0} = std::move({0});\n", PInfo.Name) : fmt::format("\tParms.{0} = {0};\n", PInfo.Name);
-			}
+			}*/
+
+			ParamAssignments += PInfo.bIsMoveParam ? fmt::format("\tParms.{0} = std::move({0});\n", PInfo.Name) : fmt::format("\tParms.{0} = {0};\n", PInfo.Name);
 
 			bHasParamsToInit = true;
 		}
@@ -903,13 +869,17 @@ void CppGenerator::GenerateStruct(const StructWrapper& Struct, StreamType& Struc
 	else if (bHasReusedTrailingPadding)
 		AlignmentString = fmt::format("SDK_ALIGN(0x{:02X}) ", Struct.GetAlignment());
 
+	// Natively packed types get the engine's lower alignment; member offsets are already exact through explicit padding.
+	const bool bIsPacked             = Struct.IsPacked();
+	const std::string PackPushString = bIsPacked ? fmt::format("#pragma pack(push, 0x{:X})\n", Struct.GetAlignment()) : "";
+
 	StructFile << fmt::format(R"(
 // {}
 // SuperAlignedSize(0x{:04X}) SuperUnalignedSize(0x{:04X}) SuperAlignment(0x{:04X}) SuperLastMemberEnd(0x{:04X})
 // bHasReusedTrailingPadding({}) bIsReusingTrailingPaddingFromSuper({})
 // StructAlignedSize(0x{:04X}) StructUnalignedSize(0x{:04X}) StructAlignment(0x{:04X})
 // 0x{:04X} (0x{:04X} - 0x{:04X})
-{}{} {}{}{}{}
+{}{}{} {}{}{}{}
 {{
 )",
 	                          Struct.GetFullName(),
@@ -925,6 +895,7 @@ void CppGenerator::GenerateStruct(const StructWrapper& Struct, StreamType& Struc
 	                          StructSizeWithoutSuper,
 	                          StructAlignedSize,
 	                          EffectiveSuperSize,
+	                          PackPushString,
 	                          bIsTemplatedType ? (Struct.GetCustomTemplateText() + "\n") : "",
 	                          bIsClass ? "class" : (bIsUnion ? "union" : "struct"),
 	                          AlignmentString,
@@ -972,6 +943,9 @@ void CppGenerator::GenerateStruct(const StructWrapper& Struct, StreamType& Struc
 	}
 
 	StructFile << "};\n";
+
+	if (bIsPacked)
+		StructFile << "#pragma pack(pop)\n";
 
 	if (MD7::Globals::GSettings.Debug.bGenerateAssertionFile)
 	{
@@ -1394,11 +1368,16 @@ std::string CppGenerator::GetMemberTypeStringWithoutConst(UEProperty Member, int
 	{
 		UEMapProperty MemberAsMapProperty = Member.Cast<UEMapProperty>();
 
-		return fmt::format("TMap<{}, {}>", GetMemberTypeStringWithoutConst(MemberAsMapProperty.GetKeyProperty(), PackageIndex), GetMemberTypeStringWithoutConst(MemberAsMapProperty.GetValueProperty(), PackageIndex));
+		// A TArray-sized map is the compact hash container; the sparse TMap is larger on every architecture.
+		const char* MapType = Member.GetSize() == static_cast<int32>(sizeof(TArray<int>)) ? "TCompactMap" : "TMap";
+
+		return fmt::format("{}<{}, {}>", MapType, GetMemberTypeStringWithoutConst(MemberAsMapProperty.GetKeyProperty(), PackageIndex), GetMemberTypeStringWithoutConst(MemberAsMapProperty.GetValueProperty(), PackageIndex));
 	}
 	else if (Flags & EClassCastFlags::SetProperty)
 	{
-		return fmt::format("TSet<{}>", GetMemberTypeStringWithoutConst(Member.Cast<UESetProperty>().GetElementProperty(), PackageIndex));
+		const char* SetType = Member.GetSize() == static_cast<int32>(sizeof(TArray<int>)) ? "TCompactSet" : "TSet";
+
+		return fmt::format("{}<{}>", SetType, GetMemberTypeStringWithoutConst(Member.Cast<UESetProperty>().GetElementProperty(), PackageIndex));
 	}
 	else if (Flags & EClassCastFlags::EnumProperty)
 	{
@@ -1475,6 +1454,101 @@ std::string CppGenerator::GetMemberTypeStringWithoutConst(UEProperty Member, int
 	}
 }
 
+// Follows the branch order of GetMemberTypeStringWithoutConst, so a property is classified the same way it is printed.
+void CppGenerator::CollectNamedStructs(UEProperty Member, std::unordered_set<int32>& OutStructIndices)
+{
+	if (!Member)
+		return;
+
+	auto [Class, FieldClass] = Member.GetClass();
+
+	const EClassCastFlags Flags = Class ? Class.GetCastFlags() : FieldClass.GetCastFlags();
+
+	const auto AddStruct = [&OutStructIndices](UEStruct Struct)
+	{
+		if (Struct)
+			OutStructIndices.insert(Struct.GetIndex());
+	};
+
+	const auto AddSignatureParams = [&OutStructIndices](UEFunction SignatureFunc)
+	{
+		if (!SignatureFunc)
+			return;
+
+		for (UEProperty Param : SignatureFunc.GetProperties())
+			CollectNamedStructs(Param, OutStructIndices);
+	};
+
+	// Operator & on cast flags tests that every bit of the right operand is set, so each flag is tested alone.
+	constexpr std::array NamelessFlags = {EClassCastFlags::ByteProperty, EClassCastFlags::UInt16Property, EClassCastFlags::UInt32Property, EClassCastFlags::UInt64Property,
+	                                      EClassCastFlags::Int8Property, EClassCastFlags::Int16Property, EClassCastFlags::IntProperty, EClassCastFlags::Int64Property,
+	                                      EClassCastFlags::FloatProperty, EClassCastFlags::DoubleProperty};
+
+	if (std::any_of(NamelessFlags.begin(), NamelessFlags.end(), [Flags](EClassCastFlags Flag) { return Flags & Flag; }))
+		return;
+
+	if (Flags & EClassCastFlags::ClassProperty)
+	{
+		if (Member.HasPropertyFlags(EPropertyFlags::UObjectWrapper))
+			AddStruct(Member.Cast<UEClassProperty>().GetMetaClass());
+	}
+	else if (Flags & EClassCastFlags::NameProperty || Flags & EClassCastFlags::StrProperty || Flags & EClassCastFlags::TextProperty || Flags & EClassCastFlags::BoolProperty)
+	{
+		// Printed as engine types declared in Basic.hpp.
+	}
+	else if (Flags & EClassCastFlags::StructProperty)
+	{
+		AddStruct(Member.Cast<UEStructProperty>().GetUnderlayingStruct());
+	}
+	else if (Flags & EClassCastFlags::ArrayProperty)
+	{
+		CollectNamedStructs(Member.Cast<UEArrayProperty>().GetInnerProperty(), OutStructIndices);
+	}
+	else if (Flags & EClassCastFlags::WeakObjectProperty || Flags & EClassCastFlags::LazyObjectProperty || Flags & EClassCastFlags::SoftClassProperty || Flags & EClassCastFlags::SoftObjectProperty ||
+	         Flags & EClassCastFlags::ObjectProperty)
+	{
+		AddStruct(Member.Cast<UEObjectProperty>().GetPropertyClass());
+	}
+	else if (MD7::Globals::GSettings.EngineCore.bEnableEncryptedObjectPropertySupport && Flags & EClassCastFlags::ObjectPropertyBase)
+	{
+		AddStruct(Member.Cast<UEObjectProperty>().GetPropertyClass());
+	}
+	else if (Flags & EClassCastFlags::MapProperty)
+	{
+		CollectNamedStructs(Member.Cast<UEMapProperty>().GetKeyProperty(), OutStructIndices);
+		CollectNamedStructs(Member.Cast<UEMapProperty>().GetValueProperty(), OutStructIndices);
+	}
+	else if (Flags & EClassCastFlags::SetProperty)
+	{
+		CollectNamedStructs(Member.Cast<UESetProperty>().GetElementProperty(), OutStructIndices);
+	}
+	else if (Flags & EClassCastFlags::EnumProperty)
+	{
+		// An enum property names no struct, its underlying property is an integer.
+	}
+	else if (Flags & EClassCastFlags::InterfaceProperty)
+	{
+		AddStruct(Member.Cast<UEInterfaceProperty>().GetPropertyClass());
+	}
+	else if (Flags & EClassCastFlags::DelegateProperty)
+	{
+		AddSignatureParams(Member.Cast<UEDelegateProperty>().GetSignatureFunction());
+	}
+	else if (Flags & EClassCastFlags::MulticastInlineDelegateProperty)
+	{
+		AddSignatureParams(Member.Cast<UEMulticastInlineDelegateProperty>().GetSignatureFunction());
+	}
+	else if (Flags & EClassCastFlags::FieldPathProperty)
+	{
+		if (InternalSettings::bIsObjPtrInsteadOfFieldPathProperty)
+			AddStruct(Member.Cast<UEObjectProperty>().GetPropertyClass());
+	}
+	else if (Flags & EClassCastFlags::OptionalProperty)
+	{
+		CollectNamedStructs(Member.Cast<UEOptionalProperty>().GetValueProperty(), OutStructIndices);
+	}
+}
+
 std::string CppGenerator::GetFunctionSignature(StructWrapper Func)
 {
 	std::string RetType = "void";
@@ -1530,6 +1604,17 @@ std::string CppGenerator::GetFunctionSignature(StructWrapper Func)
 	return RetType + "(" + OutParameters + ")";
 }
 
+UEClass CppGenerator::GetStringToNameOwner()
+{
+	if (const UEClass KismetStringLibrary = ObjectArray::FindClassFast("KismetStringLibrary"))
+		return KismetStringLibrary;
+
+	// Some games rename the library class; the function keeps its name.
+	if (const UEFunction ConvStringToName = ObjectArray::FindObjectFast<UEFunction>("Conv_StringToName", EClassCastFlags::Function))
+		return ConvStringToName.GetOuter().Cast<UEClass>();
+
+	return UEClass();
+}
 
 std::unordered_map<std::string, UEProperty> CppGenerator::GetUnknownProperties()
 {
@@ -1598,6 +1683,7 @@ void CppGenerator::GenerateNameCollisionsInl(StreamType& NameCollisionsFile)
 	const EnumManager::OverrideMaptType& EnumInfoMap    = EnumManager::GetEnumInfos();
 
 	std::unordered_map<int32 /* PackageIdx */, std::pair<std::string, int32>> PackagesAndForwardDeclarations;
+	std::unordered_set<int32> StructsNamedInNamespaces;
 
 	for (const auto& [Index, Info] : StructInfoMap)
 	{
@@ -1613,7 +1699,45 @@ void CppGenerator::GenerateNameCollisionsInl(StreamType& NameCollisionsFile)
 
 		ForwardDeclarations += fmt::format("\t{} {};\n", Struct.IsA(EClassCastFlags::Class) ? "class" : "struct", Struct.GetCppName());
 		Count++;
+
+		for (UEProperty Property : Struct.GetProperties())
+			CollectNamedStructs(Property, StructsNamedInNamespaces);
+
+		for (UEFunction Func : Struct.GetFunctions())
+		{
+			for (UEProperty Param : Func.GetProperties())
+				CollectNamedStructs(Param, StructsNamedInNamespaces);
+		}
 	}
+
+	/*
+	 * "class X*" inside a package namespace, or in the Params of that namespace's functions, declares a new X in that
+	 * namespace unless an X is already visible. Declaring the SDK-scope types first makes those references name them.
+	 */
+	std::vector<std::string> SdkScopeDeclarations;
+
+	for (const int32 Index : StructsNamedInNamespaces)
+	{
+		UEStruct Struct = ObjectArray::GetByIndex<UEStruct>(Index);
+
+		if (!Struct || Struct.IsA(EClassCastFlags::Function))
+			continue;
+
+		const StructWrapper Wrapper(Struct);
+
+		if (!Wrapper.GetUniqueName().second)
+			continue;
+
+		SdkScopeDeclarations.push_back(fmt::format("{} {};", Struct.IsA(EClassCastFlags::Class) ? "class" : "struct", GetStructPrefixedName(Wrapper)));
+	}
+
+	std::sort(SdkScopeDeclarations.begin(), SdkScopeDeclarations.end());
+
+	if (!SdkScopeDeclarations.empty())
+		NameCollisionsFile << "\n";
+
+	for (const std::string& Declaration : SdkScopeDeclarations)
+		NameCollisionsFile << Declaration << "\n";
 
 	for (const auto& [Index, Info] : EnumInfoMap)
 	{
@@ -1624,7 +1748,7 @@ void CppGenerator::GenerateNameCollisionsInl(StreamType& NameCollisionsFile)
 
 		auto& [ForwardDeclarations, Count] = PackagesAndForwardDeclarations[Enum.GetPackageIndex()];
 
-		ForwardDeclarations += fmt::format("\tenum class {} : {};\n", Enum.GetEnumPrefixedName(), GetEnumUnderlayingType(Enum));
+		ForwardDeclarations += fmt::format("\tenum class {} : {};\n", EnumWrapper(Enum).GetUniqueName().first, GetEnumUnderlayingType(Enum));
 		Count++;
 	}
 
@@ -1863,6 +1987,14 @@ void CppGenerator::WriteFileHead(StreamType& File, PackageInfoHandle Package, EF
 		File << "\n#include \"CoreUObject_classes.hpp\"";
 		File << "\n#include \"CoreUObject_structs.hpp\"\n";
 		File << "#include \"Engine_classes.hpp\"\n";
+
+		if (const UEClass StringToNameOwner = GetStringToNameOwner())
+		{
+			const std::string OwnerPackage = PackageManager::GetName(StringToNameOwner.GetPackageIndex());
+
+			if (OwnerPackage != "Engine" && OwnerPackage != "CoreUObject")
+				File << fmt::format("#include \"{}_classes.hpp\"\n", OwnerPackage);
+		}
 	}
 
 	if (Type == EFileType::Functions && (Package.HasClasses() || Package.HasParameterStructs()))
@@ -2006,6 +2138,7 @@ void RunValidationSuite();
 // GObjects/GNames resolve
 // FNames decode correctly
 // The class hierarchy walks
+// ProcessEvent calls a native function
 
 #include "Host.h"
 
@@ -2156,7 +2289,7 @@ namespace
 		     SDK::EngineInfo::EnginePatch,
 		     SDK::EngineInfo::TCharSize);
 
-		Check(SDK::EngineInfo::EngineMajor == 4 || SDK::EngineInfo::EngineMajor == 5, "EngineInfo major is 4 or 5", "%d", SDK::EngineInfo::EngineMajor);
+		Check(SDK::EngineInfo::EngineMajor >= 4 && SDK::EngineInfo::EngineMajor <= 6, "EngineInfo major is 4 to 6", "%d", SDK::EngineInfo::EngineMajor);
 		Check(SDK::EngineInfo::TCharSize == 2 || SDK::EngineInfo::TCharSize == 4, "EngineInfo TCharSize is 2 or 4", "%d", SDK::EngineInfo::TCharSize);
 	}
 
@@ -2457,6 +2590,109 @@ namespace
 		CheckEngineGlobal("GWorld", SDK::Offsets::GWorld, "World");
 	}
 
+	// The SDK accessors work without the static offsets (GObjects scan, GameViewport->World), so test them directly.
+	void CheckEngineAccessors()
+	{
+		Section("Engine Accessors");
+
+		SDK::UEngine* Engine = SDK::UEngine::GetEngine();
+
+		Check(IsPlausibleObject(Engine), "UEngine::GetEngine() returns a live object", "0x%" PRIxPTR, reinterpret_cast<uintptr_t>(Engine));
+
+		if (!IsPlausibleObject(Engine))
+			return;
+
+		Info("GetEngine() -> %s", Engine->GetFullName().c_str());
+		Check(Engine->IsA(SDK::UEngine::StaticClass()) && !Engine->IsDefaultObject(), "GetEngine() is an Engine instance, not the CDO");
+
+		// GetEngine() only scans GObjects when Offsets::GEngine is 0; run that fallback here so it is tested either way.
+		SDK::UEngine* Scanned = nullptr;
+
+		for (int32_t i = 0; i < SDK::InSDKUtils::GetGObjects()->Num() && !Scanned; i++)
+		{
+			SDK::UObject* Obj = SDK::InSDKUtils::GetObjectByIndex(i);
+
+			if (IsPlausibleObject(Obj) && Obj->IsA(SDK::UEngine::StaticClass()) && !Obj->IsDefaultObject())
+				Scanned = static_cast<SDK::UEngine*>(Obj);
+		}
+
+		Check(Scanned == Engine, "GObjects-scan fallback finds the same Engine", "0x%" PRIxPTR " vs 0x%" PRIxPTR,
+		      reinterpret_cast<uintptr_t>(Scanned), reinterpret_cast<uintptr_t>(Engine));
+
+		SDK::UWorld* World = SDK::UWorld::GetWorld();
+
+		if (!IsPlausibleObject(World))
+		{
+			Info("UWorld::GetWorld() is null (no world loaded yet), skipping world checks");
+			return;
+		}
+
+		Info("GetWorld() -> %s", World->GetFullName().c_str());
+		Check(World->IsA(SDK::UWorld::StaticClass()), "UWorld::GetWorld() IsA World");
+
+		SDK::UGameViewportClient* Viewport = Engine->GameViewport;
+
+		if (!IsPlausibleObject(Viewport))
+		{
+			Info("GEngine->GameViewport is null, skipping viewport check");
+			return;
+		}
+
+		// The GetWorld() fallback when Offsets::GWorld is 0.
+		Check(Viewport->World == World, "GameViewport->World fallback matches GetWorld()", "0x%" PRIxPTR " vs 0x%" PRIxPTR,
+		      reinterpret_cast<uintptr_t>(Viewport->World), reinterpret_cast<uintptr_t>(World));
+	}
+
+	// Calls a pure native function through ProcessEvent: a wrong vtable index faults or returns something else.
+	void CheckProcessEvent()
+	{
+		Section("ProcessEvent");
+
+		SDK::UClass* MathLibrary = SDK::UObject::FindClassFast("KismetMathLibrary");
+		SDK::UFunction* AddIntInt = SDK::UObject::FindObjectFast<SDK::UFunction>("Add_IntInt", SDK::EClassCastFlags::Function);
+
+		if (!IsPlausibleStruct(MathLibrary) || !IsPlausibleStruct(AddIntInt) || AddIntInt->Outer != MathLibrary)
+		{
+			Info("KismetMathLibrary.Add_IntInt not found, skipping the ProcessEvent call");
+			return;
+		}
+
+		// The layout is fixed, so the call needs no reflection.
+		struct FAddIntIntParms { int32_t A; int32_t B; int32_t ReturnValue; };
+
+		if (!Check(AddIntInt->Size == static_cast<int32_t>(sizeof(FAddIntIntParms)), "Add_IntInt takes (int32, int32) -> int32", "ParmsSize=%d", AddIntInt->Size))
+			return;
+
+		SDK::UObject* Cdo = MathLibrary->ClassDefaultObject;
+
+		if (!Check(IsPlausibleObject(Cdo), "KismetMathLibrary has a default object", "0x%" PRIxPTR, reinterpret_cast<uintptr_t>(Cdo)))
+			return;
+
+		void** VTable = static_cast<void**>(Cdo->VTable);
+
+		if (!Check(Host::IsReadable(reinterpret_cast<uintptr_t>(VTable + SDK::Offsets::ProcessEventIdx), sizeof(void*)),
+		           "ProcessEvent vtable slot is mapped", "Index=%d", SDK::Offsets::ProcessEventIdx))
+			return;
+
+		const uintptr_t Target = reinterpret_cast<uintptr_t>(VTable[SDK::Offsets::ProcessEventIdx]);
+		Info("ProcessEvent: Index=%d -> 0x%" PRIxPTR " (module +0x%" PRIxPTR ")", SDK::Offsets::ProcessEventIdx, Target, Target - SDK::InSDKUtils::GetImageBase());
+
+		// Past the vtable's end the slot may hold data rather than code; fail cleanly instead of jumping there.
+		if (!Check(Host::IsReadable(Target, sizeof(uint32_t)), "ProcessEvent vtable slot points to mapped memory", "0x%" PRIxPTR, Target))
+			return;
+
+		FAddIntIntParms Parms{ 19, 23, 0 };
+		Cdo->ProcessEvent(AddIntInt, &Parms);
+
+		if (!Check(Parms.ReturnValue == 42, "ProcessEvent runs Add_IntInt(19, 23)", "returned %d", Parms.ReturnValue))
+			return;
+
+		Parms = { -1000, 7, 0 };
+		Cdo->ProcessEvent(AddIntInt, &Parms);
+
+		Check(Parms.ReturnValue == -993, "ProcessEvent runs Add_IntInt(-1000, 7)", "returned %d", Parms.ReturnValue);
+	}
+
 	// Runs one check group under RunGuarded, so a fault is a failure instead of a crash.
 	void RunGroup(const char* What, const std::function<void()>& Body)
 	{
@@ -2503,6 +2739,13 @@ namespace
 			return;
 		}
 
+		// A freshly launched game has objects before it has an engine; give it time so the engine checks run.
+		for (int32_t Elapsed = 0; Elapsed < 60 && !IsPlausibleObject(SDK::UEngine::GetEngine()); Elapsed += 2)
+		{
+			std::this_thread::sleep_for(std::chrono::seconds(2));
+			Host::RefreshReadableRanges();
+		}
+
 		Host::RefreshReadableRanges();
 
 		int32_t Num = 0;
@@ -2515,6 +2758,8 @@ namespace
 		RunGroup("Classes & Hierarchy", [&] { CheckClassesAndHierarchy(); });
 		RunGroup("Outer Chains", [&] { CheckOuterChain(Sample); });
 		RunGroup("Engine Globals", [&] { CheckEngineGlobals(); });
+		RunGroup("Engine Accessors", [&] { CheckEngineAccessors(); });
+		RunGroup("ProcessEvent", [&] { CheckProcessEvent(); });
 
 		Host::Log("");
 		Host::Log("%s", kDivider);
@@ -2675,12 +2920,12 @@ cmake --build "$BUILD_DIR" --parallel
 SO=$(find "$BUILD_DIR" -maxdepth 1 -name 'lib*.so' | head -1)
 ok "Android: $SO ($(du -h "$SO" | cut -f1))"
 )BUILDSH",
-		                        Utils::Memory::Is32Bit() ? "armeabi-v7a" : "arm64-v8a");
+		                       Utils::Memory::Is32Bit() ? "armeabi-v7a" : "arm64-v8a");
 
 		fs::permissions(TestSuitFolder / "build.sh",
-		                 fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec | fs::perms::others_read | fs::perms::others_exec,
-		                 fs::perm_options::add,
-		                 Ec);
+		                fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec | fs::perms::others_read | fs::perms::others_exec,
+		                fs::perm_options::add,
+		                Ec);
 	}
 
 	/* build.cmd */
@@ -2791,7 +3036,7 @@ GOTO :EOF
 echo !_RED![error] %~1!_RESET! 1>&2
 GOTO :EOF
 )BUILDCMD",
-		                         Utils::Memory::Is32Bit() ? "armeabi-v7a" : "arm64-v8a"));
+		                                              Utils::Memory::Is32Bit() ? "armeabi-v7a" : "arm64-v8a"));
 	}
 #elif defined(__APPLE__)
 	/* build.sh */
@@ -2939,9 +3184,9 @@ ok "Installed onto $device_ip:$device_port"
 )BUILDSH";
 
 		fs::permissions(TestSuitFolder / "build.sh",
-		                 fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec | fs::perms::others_read | fs::perms::others_exec,
-		                 fs::perm_options::add,
-		                 Ec);
+		                fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec | fs::perms::others_read | fs::perms::others_exec,
+		                fs::perm_options::add,
+		                Ec);
 	}
 #endif
 
@@ -3064,9 +3309,9 @@ ok "Clean complete (${REMOVED} removed)."
 )CLEANSH";
 
 		fs::permissions(TestSuitFolder / "clean.sh",
-		                 fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec | fs::perms::others_read | fs::perms::others_exec,
-		                 fs::perm_options::add,
-		                 Ec);
+		                fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec | fs::perms::others_read | fs::perms::others_exec,
+		                fs::perm_options::add,
+		                Ec);
 	}
 
 #ifdef __ANDROID__
@@ -3446,9 +3691,9 @@ adb logcat -v time -s MD7TestSuit:V
 )LOGCATSH";
 
 		fs::permissions(TestSuitFolder / "logcat.sh",
-		                 fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec | fs::perms::others_read | fs::perms::others_exec,
-		                 fs::perm_options::add,
-		                 Ec);
+		                fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec | fs::perms::others_read | fs::perms::others_exec,
+		                fs::perm_options::add,
+		                Ec);
 	}
 
 	{
@@ -3739,7 +3984,7 @@ MD7TestSuit_FRAMEWORKS = Foundation
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 )THEOSMK",
-		                            GameName);
+		                             GameName);
 	}
 
 	{
@@ -3753,7 +3998,7 @@ Maintainer: MobileDumper-7
 Author: MobileDumper-7
 Section: Tweaks
 Depends: mobilesubstrate (>= 0.9.5000))THEOSCTRL",
-		                           GameName);
+		                            GameName);
 	}
 
 	{
@@ -3982,6 +4227,77 @@ void CppGenerator::InitPredefinedMembers()
 		}
 	}
 
+	// UEnum::Names takes the element layout UEEnum::GetNameValuePairs reads, which differs between engine versions.
+	{
+		PredefinedElements& UEnumPredefs = PredefinedMembers[ObjectArray::FindClassFast("Enum").GetIndex()];
+
+		auto MakeMember = [](std::string Type, std::string Name, int32 Offset, int32 Size, int32 Alignment) -> PredefinedMember
+		{
+			return PredefinedMember{
+			    .Comment           = "NOT AUTO-GENERATED PROPERTY",
+			    .Type              = std::move(Type),
+			    .Name              = std::move(Name),
+			    .Offset            = Offset,
+			    .Size              = Size,
+			    .ArrayDim          = 0x1,
+			    .Alignment         = Alignment,
+			    .bIsStatic         = false,
+			    .bIsZeroSizeMember = false,
+			    .bIsBitField       = false,
+			    .BitIndex          = 0xFF};
+		};
+
+		auto MakeDeclaration = [](std::string Type) -> PredefinedMember
+		{
+			return PredefinedMember{
+			    .Comment           = "NOT AUTO-GENERATED PROPERTY",
+			    .Type              = std::move(Type),
+			    .Name              = "",
+			    .Offset            = 0x0,
+			    .Size              = 0x0,
+			    .ArrayDim          = 0x1,
+			    .Alignment         = 0x0,
+			    .bIsStatic         = true,
+			    .bIsZeroSizeMember = true,
+			    .bIsBitField       = false,
+			    .BitIndex          = 0xFF};
+		};
+
+		constexpr int32 PtrSize = static_cast<int32>(sizeof(void*));
+		const int32 NamesOffset = MD7::Globals::GOffsets.UEnum.Names;
+		const int32 FNameSize   = MD7::Globals::GOffsets.FName.SizeOf;
+
+		// In a pair the value follows the name at int64 alignment, on 32-bit ARM as well.
+		const int32 ValueOffset   = Utils::Memory::AlignUp(FNameSize, static_cast<int32>(alignof(int64)));
+		const std::string NamePad = ValueOffset > FNameSize ? fmt::format(" uint8 Pad_Name[0x{:X}];", ValueOffset - FNameSize) : "";
+
+		if (InternalSettings::bIsNewUE5EnumNamesContainer)
+		{
+			// Names and values live in two arrays; bit 0 of each pointer is an allocation tag to mask off.
+			UEnumPredefs.Members =
+			    {
+			        MakeMember("uintptr_t", "NamesData", NamesOffset - PtrSize, PtrSize, PtrSize),
+			        MakeMember("uintptr_t", "ValuesData", NamesOffset, PtrSize, PtrSize),
+			        MakeMember("int32", "NumValues", NamesOffset + PtrSize, sizeof(int32), alignof(int32)),
+			    };
+		}
+		else if (InternalSettings::bIsEnumNameOnly)
+		{
+			UEnumPredefs.Members = {MakeMember("class TArray<class FName>", "Names", NamesOffset, sizeof(TArray<int>), alignof(TArray<int>))};
+		}
+		else if (InternalSettings::bIsSmallEnumValue)
+		{
+			// The value is the low byte of an int64 slot; the bytes after it are not cleared.
+			UEnumPredefs.Members =
+			    {
+			        MakeDeclaration(fmt::format("struct alignas(0x{:X}) FEnumNameValuePair {{ class FName Key;{} uint8 Value; uint8 Pad_Value[0x{:X}]; }}", alignof(int64), NamePad, sizeof(int64) - 1)),
+			        MakeMember("class TArray<FEnumNameValuePair>", "Names", NamesOffset, sizeof(TArray<int>), alignof(TArray<int>)),
+			    };
+		}
+
+		SortMembers(UEnumPredefs.Members);
+	}
+
 	const UEStruct FInstancedStruct = ObjectArray::FindStructFast("InstancedStruct");
 	if (FInstancedStruct && FInstancedStruct.GetStructSize() >= static_cast<int32>(sizeof(void*) * 2))
 	{
@@ -4013,6 +4329,18 @@ void CppGenerator::InitPredefinedMembers()
 		            .bIsBitField       = false,
 		            .BitIndex          = 0xFF}};
 
+		// Some engine builds reflect these fields; the reflected property already describes those bytes.
+		const std::vector<UEProperty> ReflectedProperties = FInstancedStruct.GetProperties();
+		std::erase_if(FInstancedStructPredefs.Members, [&ReflectedProperties](const PredefinedMember& Member)
+		{
+			return std::any_of(ReflectedProperties.begin(), ReflectedProperties.end(), [&Member](const UEProperty& Property)
+			{
+				const int32 PropertyStart = Property.GetOffset();
+				const int32 PropertyEnd   = PropertyStart + Property.GetSize() * Property.GetArrayDim();
+				return PropertyStart < Member.Offset + Member.Size && Member.Offset < PropertyEnd;
+			});
+		});
+
 		SortMembers(FInstancedStructPredefs.Members);
 	}
 
@@ -4022,12 +4350,12 @@ void CppGenerator::InitPredefinedMembers()
 	    {
 	        PredefinedMember{
 	            .Comment           = "NOT AUTO-GENERATED PROPERTY",
-	            .Type              = "int32",
+	            .Type              = InternalSettings::bUseUint8ArrayDim ? "uint8" : "int32",
 	            .Name              = "ArrayDim",
 	            .Offset            = MD7::Globals::GOffsets.Property.ArrayDim,
-	            .Size              = sizeof(int32),
+	            .Size              = InternalSettings::bUseUint8ArrayDim ? static_cast<int32>(sizeof(uint8)) : static_cast<int32>(sizeof(int32)),
 	            .ArrayDim          = 0x1,
-	            .Alignment         = alignof(int32),
+	            .Alignment         = InternalSettings::bUseUint8ArrayDim ? static_cast<int32>(alignof(uint8)) : static_cast<int32>(alignof(int32)),
 	            .bIsStatic         = false,
 	            .bIsZeroSizeMember = false,
 	            .bIsBitField       = false,
@@ -4092,7 +4420,7 @@ void CppGenerator::InitPredefinedMembers()
 	            .Comment           = "NOT AUTO-GENERATED PROPERTY",
 	            .Type              = "uint8",
 	            .Name              = "FieldSize",
-	            .Offset            = MD7::Globals::GOffsets.BoolProperty.Base,
+	            .Offset            = MD7::Globals::GOffsets.BoolProperty.Base + MD7::Globals::GOffsets.BoolProperty.FieldSizeIndex,
 	            .Size              = sizeof(uint8),
 	            .ArrayDim          = 0x1,
 	            .Alignment         = alignof(uint8),
@@ -4104,7 +4432,7 @@ void CppGenerator::InitPredefinedMembers()
 	            .Comment           = "NOT AUTO-GENERATED PROPERTY",
 	            .Type              = "uint8",
 	            .Name              = "ByteOffset",
-	            .Offset            = MD7::Globals::GOffsets.BoolProperty.Base + 0x1,
+	            .Offset            = MD7::Globals::GOffsets.BoolProperty.Base + MD7::Globals::GOffsets.BoolProperty.ByteOffsetIndex,
 	            .Size              = sizeof(uint8),
 	            .ArrayDim          = 0x1,
 	            .Alignment         = alignof(uint8),
@@ -4116,7 +4444,7 @@ void CppGenerator::InitPredefinedMembers()
 	            .Comment           = "NOT AUTO-GENERATED PROPERTY",
 	            .Type              = "uint8",
 	            .Name              = "ByteMask",
-	            .Offset            = MD7::Globals::GOffsets.BoolProperty.Base + 0x2,
+	            .Offset            = MD7::Globals::GOffsets.BoolProperty.Base + MD7::Globals::GOffsets.BoolProperty.ByteMaskIndex,
 	            .Size              = sizeof(uint8),
 	            .ArrayDim          = 0x1,
 	            .Alignment         = alignof(uint8),
@@ -4128,7 +4456,7 @@ void CppGenerator::InitPredefinedMembers()
 	            .Comment           = "NOT AUTO-GENERATED PROPERTY",
 	            .Type              = "uint8",
 	            .Name              = "FieldMask",
-	            .Offset            = MD7::Globals::GOffsets.BoolProperty.Base + 0x3,
+	            .Offset            = MD7::Globals::GOffsets.BoolProperty.Base + MD7::Globals::GOffsets.BoolProperty.FieldMaskIndex,
 	            .Size              = sizeof(uint8),
 	            .ArrayDim          = 0x1,
 	            .Alignment         = alignof(uint8),
@@ -4446,36 +4774,7 @@ void CppGenerator::InitPredefinedMembers()
 		    };
 
 
-		/*
-		 * The mask variant is always one pointer. Without a mask the padded { void*, bool } is the
-		 * usual shape, but not the only one - a game can store the bare pointer in 8 bytes, and
-		 * assuming 16 there overruns FField, leaving FProperty's own members no room at their real
-		 * offsets. Whatever field sits after Owner bounds it, so measure instead of assuming.
-		 *
-		 * Only an exact 8 is acted on, and a missing or mis-detected candidate can only push the
-		 * measurement up, never down - so anything unexpected lands back on the padded shape this
-		 * always used.
-		 */
-		const int32 FFieldVariantSize = [&]() -> int32
-		{
-			constexpr int32 PaddedSize = sizeof(void*) * 2;
-
-			if (InternalSettings::bUseMaskForFieldOwner)
-				return sizeof(void*);
-
-			if (MD7::Globals::GOffsets.FField.Owner < 0)
-				return PaddedSize;
-
-			int32 NextOffset = MD7::Globals::GOffsets.Property.SizeOf;
-			for (const int32 Candidate : {MD7::Globals::GOffsets.FField.Class, MD7::Globals::GOffsets.FField.Next, MD7::Globals::GOffsets.FField.Name, MD7::Globals::GOffsets.FField.EditorOnlyMetadata,
-			                              MD7::Globals::GOffsets.Property.ArrayDim, MD7::Globals::GOffsets.Property.ElementSize, MD7::Globals::GOffsets.Property.PropertyFlags, MD7::Globals::GOffsets.Property.Offset_Internal})
-			{
-				if (Candidate > MD7::Globals::GOffsets.FField.Owner && Candidate < NextOffset)
-					NextOffset = Candidate;
-			}
-
-			return (NextOffset - MD7::Globals::GOffsets.FField.Owner) == sizeof(void*) ? static_cast<int32>(sizeof(void*)) : PaddedSize;
-		}();
+		const int32 FFieldVariantSize = GetFFieldVariantSize();
 
 		const int32 IdentifierOffset      = InternalSettings::bUseMaskForFieldOwner ? 0x0 : sizeof(void*);
 		std::string UObjectIdentifierType = (InternalSettings::bUseMaskForFieldOwner ? "constexpr uint64" : "bool");
@@ -4595,29 +4894,42 @@ void CppGenerator::InitPredefinedMembers()
 		SortMembers(FFieldClass.Properties);
 		SortMembers(FFieldVariant.Properties);
 
-		// Insert FField ObjFlags
+		// Only where it was found: a guessed slot would label padding or another member as the flags.
+		if (MD7::Globals::GOffsets.FField.Flags != -1)
 		{
-			SortMembers(FField.Properties);
-			{
-				int ObjFlags = FindFreeOffset(FField.Properties, sizeof(int32), sizeof(int32));
-				FField.Properties.push_back(PredefinedMember{
-				    .Comment           = "NOT AUTO-GENERATED PROPERTY",
-				    .Type              = "int32",
-				    .Name              = "ObjFlags",
-				    .Offset            = ObjFlags,
-				    .Size              = sizeof(int32),
-				    .ArrayDim          = 0x1,
-				    .Alignment         = alignof(int32),
-				    .bIsStatic         = false,
-				    .bIsZeroSizeMember = false,
-				    .bIsBitField       = false,
-				    .BitIndex          = 0xFF});
-			}
-			SortMembers(FField.Properties);
+			FField.Properties.push_back(PredefinedMember{
+			    .Comment           = "NOT AUTO-GENERATED PROPERTY",
+			    .Type              = "int32",
+			    .Name              = "ObjFlags",
+			    .Offset            = MD7::Globals::GOffsets.FField.Flags,
+			    .Size              = sizeof(int32),
+			    .ArrayDim          = 0x1,
+			    .Alignment         = alignof(int32),
+			    .bIsStatic         = false,
+			    .bIsZeroSizeMember = false,
+			    .bIsBitField       = false,
+			    .BitIndex          = 0xFF});
 		}
 
+		SortMembers(FField.Properties);
 
-		FProperty.Properties           = PropertyMembers;
+
+		FProperty.Properties = PropertyMembers;
+
+		/*
+		 * FProperty's data can end short of its aligned size, with FBoolProperty's fields in that tail
+		 * padding: the bool fields bound the data from above, the known members from below. Derived
+		 * members are laid out from this unaligned size, and sizeof still aligns up to Property.SizeOf.
+		 */
+		if (MD7::Globals::GOffsets.BoolProperty.Base > 0x0 && MD7::Globals::GOffsets.BoolProperty.Base < FProperty.Size)
+		{
+			int32 KnownMembersEnd = 0x0;
+			for (const PredefinedMember& Member : PropertyMembers)
+				KnownMembersEnd = std::max(KnownMembersEnd, Member.Offset + Member.Size * Member.ArrayDim);
+
+			FProperty.Size = std::max(KnownMembersEnd, MD7::Globals::GOffsets.BoolProperty.Base);
+		}
+
 		FByteProperty.Properties       = BytePropertyMembers;
 		FBoolProperty.Properties       = BoolPropertyMembers;
 		FObjectPropertyBase.Properties = ObjectPropertyBaseMembers;
@@ -6251,7 +6563,19 @@ void CppGenerator::GenerateBasicFiles(StreamType& BasicHpp, StreamType& BasicCpp
 	                                               (!MD7::Globals::GSettings.CppGenerator.SDKNamespaceName.empty() ? SDKMacroDefinitions : ""));
 
 	WriteFileHead(BasicHpp, nullptr, EFileType::BasicHpp, "Basic file containing structs required by the SDK", CustomIncludes);
-	WriteFileHead(BasicCpp, nullptr, EFileType::BasicCpp, "Basic file containing function-implementations from Basic.hpp", "");
+	/* Headers the default GetImageBase body needs, kept out of Basic.hpp so an SDK with a user-supplied
+	   GetImageBase still pulls in nothing platform-specific. At global scope: Basic.cpp's body sits in the SDK namespace. */
+	constexpr const char* BasicCppPlatformIncludes = R"(#include <cstdint>
+#include <cstring>
+
+#if defined(__APPLE__)
+	#include <mach-o/dyld.h>
+#else
+	#include <link.h>
+#endif
+)";
+
+	WriteFileHead(BasicCpp, nullptr, EFileType::BasicCpp, "Basic file containing function-implementations from Basic.hpp", BasicCppPlatformIncludes + MD7::Globals::GSettings.CppGenerator.BasicCppIncludes);
 
 	BasicHpp << R"(
 // Forward declarations because in-line forward declarations make the compiler think 'GetStaticClass()' is a class template
@@ -6261,6 +6585,7 @@ class UFunction;
 class UScriptStruct;
 class FName;
 class TUObjectArray;
+struct FUObjectItem;
 )";
 
 	/* use namespace of UnrealContainers */
@@ -6352,6 +6677,9 @@ namespace InSDKUtils
 	/* Custom 'GetObjectByIndex' function */
 	BasicHpp << "\tUObject* GetObjectByIndex(int32 Index);\n\n";
 
+	/* Custom 'GetObjectItemByIndex' function */
+	BasicHpp << "\tconst FUObjectItem* GetObjectItemByIndex(int32 Index);\n\n";
+
 	/* Module-name matching, used by the default GetImageBase body. */
 	BasicHpp << R"(	/* True when Path's filename is EngineInfo::UnrealModuleName. A plain suffix test would also
 	   accept "notlibUE4.so", so a separator is required before the name. */
@@ -6393,6 +6721,7 @@ namespace InSDKUtils
 	uintptr_t DecryptGWorld(uintptr_t WorldPtr);
 	uintptr_t DecryptFNameChunk(uintptr_t ChunkAddr, int32 ChunkIndex);
 	uintptr_t DecryptFNameEntry(uintptr_t EntryAddr, int32 EntryIndex);
+	uintptr_t DecryptFNameStringAddr(uintptr_t StringAddr);
 	uintptr_t DecryptObjectsChunk(uintptr_t ChunkAddr, int32 ChunkIndex);
 	UObject* DecryptFObjectItemEntry(UObject* Object);
 	void DecryptFNameUTF8(char* Data, int32 Len);
@@ -6402,18 +6731,8 @@ namespace InSDKUtils
 
 )";
 
-	/* Headers and the name match the default GetImageBase body needs. Emitted here rather than in
-	   Basic.hpp so an SDK with a user-supplied GetImageBase still pulls in nothing platform-specific. */
+	/* The name match the default GetImageBase body needs; its headers are in BasicCppPlatformIncludes. */
 	BasicCpp << R"(
-#include <cstdint>
-#include <cstring>
-
-#if defined(__APPLE__)
-	#include <mach-o/dyld.h>
-#else
-	#include <link.h>
-#endif
-
 bool InSDKUtils::PathEndsWithModuleName(const char* Path)
 {
 	if (!Path)
@@ -6620,6 +6939,12 @@ std::string InSDKUtils::DecodeNameString(const void* Data, int32 NumChars, int32
 
 	BasicCpp << "\n";
 
+	BasicCpp << fmt::format(R"(uintptr_t DecryptionUtils::DecryptFNameStringAddr(uintptr_t StringAddr)
+{})",
+	                        CppDecryptSettings.DecryptFNameStringAddrFuncBody.empty() ? "{\n\treturn StringAddr;\n}\n" : CppDecryptSettings.DecryptFNameStringAddrFuncBody);
+
+	BasicCpp << "\n";
+
 	BasicCpp << fmt::format(R"(uintptr_t DecryptionUtils::DecryptObjectsChunk(uintptr_t ChunkAddr, int32 ChunkIndex)
 {})",
 	                        CppDecryptSettings.DecryptObjectsChunkFuncBody.empty() ? "{\n\treturn ChunkAddr;\n}\n" : CppDecryptSettings.DecryptObjectsChunkFuncBody);
@@ -6692,8 +7017,8 @@ std::string InSDKUtils::DecodeNameString(const void* Data, int32 NumChars, int32
 	   second, so the two expressions are not interchangeable. */
 	const bool bIsChunkedObjects = MD7::Globals::GLayouts.ObjectsLayout->GetType() != EObjectsType::Array;
 
-	const std::string DefaultGetObjectByIndexBody = bIsChunkedObjects
-	                                                    ? R"({
+	const std::string DefaultGetObjectItemByIndexBody = bIsChunkedObjects
+	                                                        ? R"({
 	/* Chunked object array. Change this if the game stores its objects some other way. */
 	TUObjectArray* Objects = GetGObjects();
 
@@ -6717,10 +7042,10 @@ std::string InSDKUtils::DecodeNameString(const void* Data, int32 NumChars, int32
 	   the subscript operator would drift whenever the engine's element size is not a multiple of it. */
 	const uint8* Item = reinterpret_cast<const uint8*>(Chunk) + ((Index % TUObjectArray::ElementsPerChunk) * FUObjectItem::Stride);
 
-	return DecryptionUtils::DecryptFObjectItemEntry(reinterpret_cast<const FUObjectItem*>(Item)->Object);
+	return reinterpret_cast<const FUObjectItem*>(Item);
 }
 )"
-	                                                    : R"({
+	                                                        : R"({
 	/* Fixed object array. Change this if the game stores its objects some other way. */
 	TUObjectArray* Objects = GetGObjects();
 
@@ -6736,7 +7061,14 @@ std::string InSDKUtils::DecodeNameString(const void* Data, int32 NumChars, int32
 	   the subscript operator would drift whenever the engine's element size is not a multiple of it. */
 	const uint8* Item = reinterpret_cast<const uint8*>(Items) + (Index * FUObjectItem::Stride);
 
-	return DecryptionUtils::DecryptFObjectItemEntry(reinterpret_cast<const FUObjectItem*>(Item)->Object);
+	return reinterpret_cast<const FUObjectItem*>(Item);
+}
+)";
+
+	const std::string DefaultGetObjectByIndexBody = R"({
+	const FUObjectItem* Item = GetObjectItemByIndex(Index);
+
+	return Item ? Item->GetObject() : nullptr;
 }
 )";
 
@@ -6762,11 +7094,11 @@ std::string InSDKUtils::DecodeNameString(const void* Data, int32 NumChars, int32
 		   allocation on a small/legacy chunk as it is to land safely - so this path is only taken when
 		   a profile actually asked for it; everything else keeps the original byte-at-a-time read. */
 		const bool bNeedsStringDecryption = !CppSettings.DecryptionUtils.DecryptFNameUTF8FuncBody.empty() ||
-		                                     !CppSettings.DecryptionUtils.DecryptFNameUTF16FuncBody.empty() ||
-		                                     !CppSettings.DecryptionUtils.DecryptFNameUTF32FuncBody.empty();
+		                                    !CppSettings.DecryptionUtils.DecryptFNameUTF16FuncBody.empty() ||
+		                                    !CppSettings.DecryptionUtils.DecryptFNameUTF32FuncBody.empty();
 
 		const std::string EntryBody = bNeedsStringDecryption
-		                                   ? fmt::format(R"(
+		                                  ? fmt::format(R"(
 	// Decrypt on a local copy; never write through Entry->String directly.
 	const int32 MaxChars = 0x{0:X} / CharSize;
 
@@ -6780,30 +7112,27 @@ std::string InSDKUtils::DecodeNameString(const void* Data, int32 NumChars, int32
 
 	return DecodeNameString(LocalBuffer, MaxChars, CharSize, true);
 )",
-		                                                     NameBufferSize,
-		                                                     InternalSettings::bUseChar16String ? "DecryptFNameUTF16" : "DecryptFNameUTF32",
-		                                                     InternalSettings::bUseChar16String ? "char16_t" : "char32_t")
-		                                   : fmt::format(R"(
+		                                                NameBufferSize,
+		                                                InternalSettings::bUseChar16String ? "DecryptFNameUTF16" : "DecryptFNameUTF32",
+		                                                InternalSettings::bUseChar16String ? "char16_t" : "char32_t")
+		                                  : fmt::format(R"(
 	return DecodeNameString(Entry->String, 0x{:X}, CharSize, true);
 )",
-		                                                 NameBufferSize);
+		                                                NameBufferSize);
 
 		DefaultGetNameByIndexBody = fmt::format(R"({{
 	/* Legacy TNameEntryArray: ordinal chunk indexing, NUL-terminated entries.
 	   Change this if the game stores its names some other way. */
 	TNameEntryArray* Names = reinterpret_cast<TNameEntryArray*>(GetGNames());
 
-	if (!Names || Index < 0)
+	if (!Names || Index < 0{})
 		return "";
 
-	/* The chunk table is inline, so it starts at the Chunks member, not at its value. Chunks past
-	   the live count are unallocated, so an index beyond it reads a pointer that was never set. */
 	const int32 ChunkIndex = Index / TNameEntryArray::ElementsPerChunk;
 	const int32 InChunk    = Index % TNameEntryArray::ElementsPerChunk;
 
-	FNameEntry** const* ChunkTable = reinterpret_cast<FNameEntry** const*>(&Names->Chunks);
-	FNameEntry** Chunk             = reinterpret_cast<FNameEntry**>(
-	    DecryptionUtils::DecryptFNameChunk(reinterpret_cast<uintptr_t>(ChunkTable[ChunkIndex]), ChunkIndex));
+	FNameEntry** Chunk = reinterpret_cast<FNameEntry**>(
+	    DecryptionUtils::DecryptFNameChunk(reinterpret_cast<uintptr_t>(Names->GetChunks()[ChunkIndex]), ChunkIndex));
 
 	if (!Chunk)
 		return "";
@@ -6818,6 +7147,8 @@ std::string InSDKUtils::DecodeNameString(const void* Data, int32 NumChars, int32
 	const int32 CharSize = ({}) ? EngineInfo::TCharSize : 1;
 {}}}
 )",
+		                                        /* An index past the live count would read a chunk slot that was never set. */
+		                                        NameLayout->NumElements != -1 ? " || Index >= Names->NumElements" : "",
 		                                        WideTest,
 		                                        EntryBody);
 	}
@@ -6841,15 +7172,13 @@ std::string InSDKUtils::DecodeNameString(const void* Data, int32 NumChars, int32
 		    !InternalSettings::bUseOutlineNumberName
 		        ? ""
 		        : fmt::format(R"(
-	/* A zero length marks an outline-number entry: (FNameEntryId, Number), not characters. */
+	/* A zero length marks an outline-number entry: the base entry's index and a Number, not characters. */
 	if (Length == 0)
 	{{
-		const uint8* Payload = reinterpret_cast<const uint8*>(Entry) + 0x{:X};
-
 		int32 BaseIndex = 0;
 		int32 Number    = 0;
-		std::memcpy(&BaseIndex, Payload, sizeof(BaseIndex));
-		std::memcpy(&Number, Payload + sizeof(BaseIndex), sizeof(Number));
+		std::memcpy(&BaseIndex, reinterpret_cast<const uint8*>(Entry) + 0x{:X}, sizeof(BaseIndex));
+		std::memcpy(&Number, reinterpret_cast<const uint8*>(Entry) + 0x{:X}, sizeof(Number));
 
 		if (BaseIndex == Index)
 			return "";
@@ -6863,7 +7192,18 @@ std::string InSDKUtils::DecodeNameString(const void* Data, int32 NumChars, int32
 		return Number > 0 ? Base + "_" + std::to_string(Number - 1) : Base;
 	}}
 )",
-		                      NameLayout->FNameEntry.String + ((NameLayout->FNameEntry.String == 6) ? 2 : 0));
+		                      NameLayout->FNameEntry.GetRedirectBaseIndexOffset(),
+		                      NameLayout->FNameEntry.GetRedirectNumberOffset());
+
+		/* Only trusted where the allocator declares it, right before the block table: a field found
+		   elsewhere may have matched the block count by chance and would then hide live blocks. */
+		const bool bHasCurrentBlock       = NameLayout->MaxChunkIndex != -1 && NameLayout->MaxChunkIndex + static_cast<int32>(2 * sizeof(int32)) == NameLayout->Blocks;
+		const std::string BlockBoundCheck = bHasCurrentBlock ? R"(
+	/* Blocks past the allocator's current one were never handed out. */
+	if (ChunkIdx > Names->MaxChunkIndex)
+		return "";
+)"
+		                                                     : "";
 
 		DefaultGetNameByIndexBody = fmt::format(R"({{
 	/* FNamePool: the index splits into a block and a byte offset scaled by FNameEntry::Stride.
@@ -6873,14 +7213,11 @@ std::string InSDKUtils::DecodeNameString(const void* Data, int32 NumChars, int32
 	if (!Names || Index < 0)
 		return "";
 
-	/* The block table is inline, so it starts at the Blocks member, not at its value. */
-	const uint8* const* BlockTable = reinterpret_cast<const uint8* const*>(&Names->Blocks);
-
 	const int32 ChunkIdx = Index >> FNamePool::BlocksBit;
 	const int32 InChunk  = Index & ((1 << FNamePool::BlocksBit) - 1);
-
+{}
 	const uint8* Block = reinterpret_cast<const uint8*>(
-	    DecryptionUtils::DecryptFNameChunk(reinterpret_cast<uintptr_t>(BlockTable[ChunkIdx]), ChunkIdx));
+	    DecryptionUtils::DecryptFNameChunk(reinterpret_cast<uintptr_t>(Names->GetBlocks()[ChunkIdx]), ChunkIdx));
 
 	if (!Block)
 		return "";
@@ -6900,8 +7237,11 @@ std::string InSDKUtils::DecodeNameString(const void* Data, int32 NumChars, int32
 	const int32 MaxChars      = 0x{:X} / CharSize;
 	const int32 ClampedLength = Length < MaxChars ? Length : MaxChars;
 
+	const uint8* StringAddr = reinterpret_cast<const uint8*>(
+	    DecryptionUtils::DecryptFNameStringAddr(reinterpret_cast<uintptr_t>(Entry->String)));
+
 	uint8 LocalBuffer[0x{:X}]{{}};
-	std::memcpy(LocalBuffer, Entry->String, ClampedLength * CharSize);
+	std::memcpy(LocalBuffer, StringAddr, ClampedLength * CharSize);
 
 	if (CharSize == 1)
 		DecryptionUtils::DecryptFNameUTF8(reinterpret_cast<char*>(LocalBuffer), ClampedLength);
@@ -6911,6 +7251,7 @@ std::string InSDKUtils::DecodeNameString(const void* Data, int32 NumChars, int32
 	return DecodeNameString(LocalBuffer, ClampedLength, CharSize, false);
 }}
 )",
+		                                        BlockBoundCheck,
 		                                        LengthExpr,
 		                                        OutlineNumberBlock,
 		                                        NameBufferSize,
@@ -6942,6 +7283,12 @@ std::string InSDKUtils::DecodeNameString(const void* Data, int32 NumChars, int32
 	BasicCpp << fmt::format(R"(UObject* InSDKUtils::GetObjectByIndex(int32 Index)
 {})",
 	                        MD7::Globals::GSettings.CppGenerator.InSDKUtils.GetObjectByIndexFuncBody.empty() ? DefaultGetObjectByIndexBody : MD7::Globals::GSettings.CppGenerator.InSDKUtils.GetObjectByIndexFuncBody);
+
+	BasicCpp << "\n";
+
+	BasicCpp << fmt::format(R"(const FUObjectItem* InSDKUtils::GetObjectItemByIndex(int32 Index)
+{})",
+	                        MD7::Globals::GSettings.CppGenerator.InSDKUtils.GetObjectItemByIndexFuncBody.empty() ? DefaultGetObjectItemByIndexBody : MD7::Globals::GSettings.CppGenerator.InSDKUtils.GetObjectItemByIndexFuncBody);
 
 	BasicHpp << R"(
 namespace BasicFilesImplUtils
@@ -6986,12 +7333,21 @@ int32 BasicFilesImplUtils::GetObjectIndex(class UClass* Class)
 {
 	return Class->Index;
 }
+)";
 
+	/* The members that identify a name, read one by one: a raw 8-byte read would take in whatever
+	   follows a 4-byte FName and miss the Number of a wider one. */
+	BasicCpp << fmt::format(R"(
 uint64 BasicFilesImplUtils::GetObjFNameAsUInt64(class UClass* Class)
-{
-	return *reinterpret_cast<uint64*>(&Class->Name);
-}
+{{
+	return {};
+}}
+)",
+	                        InternalSettings::bUseOutlineNumberName
+	                            ? "static_cast<uint32>(Class->Name.ComparisonIndex)"
+	                            : "(static_cast<uint64>(static_cast<uint32>(Class->Name.Number)) << 32) | static_cast<uint32>(Class->Name.ComparisonIndex)");
 
+	BasicCpp << R"(
 class UObject* BasicFilesImplUtils::GetObjectByIndex(int32 Index)
 {
 	return InSDKUtils::GetObjectByIndex(Index);
@@ -7012,12 +7368,23 @@ UFunction* BasicFilesImplUtils::FindFunctionByFName(const FName* Name)
 
 	return nullptr;
 }
+)";
 
+	std::string StringToNameOwnerName = "UKismetStringLibrary";
+	if (const UEClass StringToNameOwner = GetStringToNameOwner())
+		StringToNameOwnerName = GetStructPrefixedName(StructWrapper(StringToNameOwner));
+	else
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Warning, "GenerateBasicFiles: No class owns 'Conv_StringToName', StringToName will not compile.\n");
+
+	BasicCpp << fmt::format(R"(
 FName BasicFilesImplUtils::StringToName(const TCHAR* Name)
-{
-	return UKismetStringLibrary::Conv_StringToName(FString(Name));
-}
+{{
+	return {}::Conv_StringToName(FString(Name));
+}}
+)",
+	                        StringToNameOwnerName);
 
+	BasicCpp << R"(
 UObject* BasicFilesImplUtils::GetDefaultObjectImpl(UClass* Class)
 {
 	if (Class)
@@ -7152,6 +7519,41 @@ ClassType* GetDefaultObjImpl()
 }
 )";
 
+	/* Members shared by both FUObjectItem layouts: the serial number weak pointers are checked against,
+	   and GetObject(), since the Object field can hold the object encrypted or encoded. */
+	auto AddObjectItemExtras = [](PredefinedStruct& FUObjectItem)
+	{
+		const int32 SerialNumber = MD7::Globals::GInSDKOffsets.FUObjectItem.SerialNumber;
+
+		if (SerialNumber != -1 && SerialNumber + static_cast<int32>(sizeof(int32)) <= FUObjectItem.Size)
+		{
+			FUObjectItem.Properties.push_back(PredefinedMember{
+			    .Comment           = "NOT AUTO-GENERATED PROPERTY",
+			    .Type              = "int32",
+			    .Name              = "SerialNumber",
+			    .Offset            = SerialNumber,
+			    .Size              = sizeof(int32),
+			    .ArrayDim          = 0x1,
+			    .Alignment         = alignof(int32),
+			    .bIsStatic         = false,
+			    .bIsZeroSizeMember = false,
+			    .bIsBitField       = false,
+			    .BitIndex          = 0xFF});
+		}
+
+		const std::string& GetObjectBody = MD7::Globals::GSettings.CppGenerator.InSDKUtils.ObjectItemGetObjectFuncBody;
+
+		FUObjectItem.Functions.push_back(PredefinedFunction{
+		    .CustomComment  = "",
+		    .ReturnType     = "inline class UObject*",
+		    .NameWithParams = "GetObject()",
+		    .Body           = GetObjectBody.empty() ? "{\n\treturn DecryptionUtils::DecryptFObjectItemEntry(Object);\n}\n" : GetObjectBody,
+		    .bIsStatic      = false,
+		    .bIsConst       = true,
+		    .bIsBodyInline  = true,
+		    .bIsCtor        = false});
+	};
+
 	if (MD7::Globals::GLayouts.ObjectsLayout->GetType() == EObjectsType::Array)
 	{
 		const auto ObjLayout        = reinterpret_cast<FFixedUObjectArrayLayout*>(MD7::Globals::GLayouts.ObjectsLayout.get());
@@ -7188,6 +7590,7 @@ ClassType* GetDefaultObjImpl()
 		    .bIsBitField       = false,
 		    .BitIndex          = 0xFF});
 
+		AddObjectItemExtras(FUObjectItem);
 		SortMembers(FUObjectItem.Properties);
 		GenerateStruct(&FUObjectItem, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
 
@@ -7328,6 +7731,7 @@ ClassType* GetDefaultObjImpl()
 		    .bIsBitField       = false,
 		    .BitIndex          = 0xFF});
 
+		AddObjectItemExtras(FUObjectItem);
 		SortMembers(FUObjectItem.Properties);
 		GenerateStruct(&FUObjectItem, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
 
@@ -7557,13 +7961,14 @@ ClassType* GetDefaultObjImpl()
 			    .bIsCtor       = false});
 		}
 
+		/* The table is inline, so it starts at the Chunks member, not at its value. */
 		TNameEntryArray.Functions.push_back(PredefinedFunction{
 		    .CustomComment  = "",
-		    .ReturnType     = "inline uintptr_t",
+		    .ReturnType     = "inline FNameEntry** const*",
 		    .NameWithParams = "GetChunks()",
 		    .Body =
 		        R"({
-	return Chunks;
+	return reinterpret_cast<FNameEntry** const*>(&Chunks);
 }
 )",
 		    .bIsStatic     = false,
@@ -7710,13 +8115,14 @@ ClassType* GetDefaultObjImpl()
 			    .bIsCtor       = false});
 		}
 
+		/* The table is inline, so it starts at the Blocks member, not at its value. */
 		FNamePool.Functions.push_back(PredefinedFunction{
 		    .CustomComment  = "",
-		    .ReturnType     = "inline uintptr_t",
+		    .ReturnType     = "inline const uint8* const*",
 		    .NameWithParams = "GetBlocks()",
 		    .Body =
 		        R"({
-	return Blocks;
+	return reinterpret_cast<const uint8* const*>(&Blocks);
 }
 )",
 		    .bIsStatic     = false,
@@ -8191,40 +8597,61 @@ namespace FTextImpl
 	            .BitIndex          = 0xFF},
 	    };
 
+	/* A slot is reused once its object is destroyed; only the serial number tells whether it still holds
+	   the object the pointer was made for. Items are consulted only when objects are read through them. */
+	const bool bCheckSerialNumber = MD7::Globals::GInSDKOffsets.FUObjectItem.SerialNumber != -1 && MD7::Globals::GSettings.CppGenerator.InSDKUtils.GetObjectByIndexFuncBody.empty();
+
 	FWeakObjectPtr.Functions =
 	    {
 	        PredefinedFunction{
 	            .CustomComment  = "",
 	            .ReturnType     = "bool",
 	            .NameWithParams = "IsValid()",
-	            .Body =
-	                R"({
+	            .Body           = bCheckSerialNumber ? R"({
+	if (ObjectSerialNumber == 0 || ObjectIndex < 0)
+		return false;
+
+	const FUObjectItem* Item = InSDKUtils::GetObjectItemByIndex(ObjectIndex);
+
+	return Item && Item->SerialNumber == ObjectSerialNumber && Item->GetObject() != nullptr;
+})"
+	                                                 : R"({
 	return ObjectIndex > 0 || (ObjectSerialNumber > 0 && ObjectIndex >= 0);
 })",
-	            .bIsStatic     = false,
-	            .bIsConst      = true,
-	            .bIsBodyInline = false},
+	            .bIsStatic      = false,
+	            .bIsConst       = true,
+	            .bIsBodyInline  = false},
 	        PredefinedFunction{
 	            .CustomComment  = "",
 	            .ReturnType     = "class UObject*",
 	            .NameWithParams = "Get()",
-	            .Body =
-	                R"({
+	            .Body           = bCheckSerialNumber ? R"({
+	if (ObjectSerialNumber == 0 || ObjectIndex < 0)
+		return nullptr;
+
+	const FUObjectItem* Item = InSDKUtils::GetObjectItemByIndex(ObjectIndex);
+
+	if (!Item || Item->SerialNumber != ObjectSerialNumber)
+		return nullptr;
+
+	return Item->GetObject();
+})"
+	                                                 : R"({
 	if (!IsValid())
 		return nullptr;
 	return InSDKUtils::GetObjectByIndex(ObjectIndex);
 })",
-	            .bIsStatic     = false,
-	            .bIsConst      = true,
-	            .bIsBodyInline = false,
-	            .bIsCtor       = false},
+	            .bIsStatic      = false,
+	            .bIsConst       = true,
+	            .bIsBodyInline  = false,
+	            .bIsCtor        = false},
 	        PredefinedFunction{
 	            .CustomComment  = "",
 	            .ReturnType     = "class UObject*",
 	            .NameWithParams = "operator->()",
 	            .Body =
 	                R"({
-	return InSDKUtils::GetObjectByIndex(ObjectIndex);
+	return Get();
 })",
 	            .bIsStatic     = false,
 	            .bIsConst      = true,
@@ -8236,7 +8663,7 @@ namespace FTextImpl
 	            .NameWithParams = "operator==(const FWeakObjectPtr& Other)",
 	            .Body =
 	                R"({
-	return ObjectIndex == Other.ObjectIndex;
+	return ObjectIndex == Other.ObjectIndex && ObjectSerialNumber == Other.ObjectSerialNumber;
 })",
 	            .bIsStatic     = false,
 	            .bIsConst      = true,
@@ -8248,7 +8675,7 @@ namespace FTextImpl
 	            .NameWithParams = "operator!=(const FWeakObjectPtr& Other)",
 	            .Body =
 	                R"({
-	return ObjectIndex != Other.ObjectIndex;
+	return !(*this == Other);
 })",
 	            .bIsStatic     = false,
 	            .bIsConst      = true,
@@ -8260,6 +8687,9 @@ namespace FTextImpl
 	            .NameWithParams = "operator==(const class UObject* Other)",
 	            .Body =
 	                R"({
+	if (!Other)
+		return Get() == nullptr;
+
 	return ObjectIndex == Other->Index;
 })",
 	            .bIsStatic     = false,
@@ -8272,7 +8702,7 @@ namespace FTextImpl
 	            .NameWithParams = "operator!=(const class UObject* Other)",
 	            .Body =
 	                R"({
-	return ObjectIndex != Other->Index;
+	return !(*this == Other);
 })",
 	            .bIsStatic     = false,
 	            .bIsConst      = true,
@@ -8781,16 +9211,16 @@ private:
 	{
 		if constexpr (!bIsIntrusiveUnsetCheck)
 			return StoredValue.Value;
-
-		return StoredValue;
+		else
+			return StoredValue;
 	}
 
 	inline const uint8* GetValueBytes() const
 	{
 		if constexpr (!bIsIntrusiveUnsetCheck)
 			return StoredValue.Value;
-
-		return StoredValue;
+		else
+			return StoredValue;
 	}
 public:
 
@@ -8807,11 +9237,16 @@ public:
 	inline bool IsSet() const
 	{
 		if constexpr (!bIsIntrusiveUnsetCheck)
+		{
 			return StoredValue.bIsSet;
+		}
+		else
+		{
+			/* Without a flag the unset state is a value of the type itself; for an object pointer that is null. */
+			static_assert(std::is_pointer_v<OptionalType>, "The unset state of this type is not known; read GetValueRef() and test it yourself.");
 
-		constexpr char ZeroBytes[sizeof(OptionalType)];
-
-		return memcmp(GetValueBytes(), &ZeroBytes, sizeof(OptionalType)) == 0;
+			return GetValueRef() != nullptr;
+		}
 	}
 
 	inline explicit operator bool() const
@@ -10228,6 +10663,20 @@ namespace UC
 	public:
 		template<typename KeyType, typename ValueType> friend Iterators::TMapIterator<KeyType, ValueType> begin(const TMap& Map);
 		template<typename KeyType, typename ValueType> friend Iterators::TMapIterator<KeyType, ValueType> end  (const TMap& Map);
+	};
+
+	/*
+	* Compact hash containers, used for TSet/TMap by engines that enable them: the elements are stored densely
+	* like a TArray's, followed by their hash in the same allocation. Read them as arrays of elements.
+	*/
+	template<typename SetElementType>
+	class TCompactSet : public TArray<SetElementType>
+	{
+	};
+
+	template<typename KeyElementType, typename ValueElementType>
+	class TCompactMap : public TArray<TPair<KeyElementType, ValueElementType>>
+	{
 	};
 
 	namespace Iterators

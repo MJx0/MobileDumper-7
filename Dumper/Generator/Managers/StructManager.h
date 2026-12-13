@@ -28,6 +28,9 @@ struct StructInfo
 	/* Whether alignment should be explicitly specified with 'alignas(Alignment)' */
 	bool bUseExplicitAlignment;
 
+	/* Whether the native type is packed below its members' alignment; emitted under '#pragma pack(push, Alignment)' */
+	bool bIsPacked = false;
+
 	/* Whether this struct has child-structs for which the compiler places members in this structs' trailing padding, see example above (line 9) */
 	bool bHasReusedTrailingPadding = false;
 
@@ -57,6 +60,7 @@ public:
 	int32 GetUnalignedSize() const;
 	int32 GetAlignment() const;
 	bool ShouldUseExplicitAlignment() const;
+	bool IsPacked() const;
 	const StringEntry& GetName() const;
 
 	/* False when this handle came from the sentinel StructManager returns for a

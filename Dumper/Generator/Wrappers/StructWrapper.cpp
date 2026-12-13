@@ -116,6 +116,11 @@ bool StructWrapper::ShouldUseExplicitAlignment() const
 	return bIsUnrealStruct ? InfoHandle.ShouldUseExplicitAlignment() : PredefStruct->bUseExplictAlignment;
 }
 
+bool StructWrapper::IsPacked() const
+{
+	return bIsUnrealStruct && InfoHandle.IsPacked();
+}
+
 bool StructWrapper::HasReusedTrailingPadding() const
 {
 	return bIsUnrealStruct && InfoHandle.HasReusedTrailingPadding();

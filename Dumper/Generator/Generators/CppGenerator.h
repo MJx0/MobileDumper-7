@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <unordered_set>
 
 #include "../HashStringTable.h"
 #include "../Managers/DependencyManager.h"
@@ -110,13 +111,15 @@ private:
 	static void GenerateEnum(const EnumWrapper& Enum, StreamType& StructFile);
 
 private: /* utility functions */
-	static int32 FindFreeOffset(const std::vector<PredefinedMember>& Properties, int32 Size, int32 Alignment);
 
 	static std::string GetMemberTypeString(const PropertyWrapper& MemberWrapper, int32 PackageIndex = -1, bool bAllowForConstPtrMembers = false /* const USomeClass* Member; */);
 	static std::string GetMemberTypeString(UEProperty Member, int32 PackageIndex = -1, bool bAllowForConstPtrMembers = false);
 	static std::string GetMemberTypeStringWithoutConst(UEProperty Member, int32 PackageIndex = -1, bool* bOutIsUnknownProperty = nullptr);
 
 	static std::string GetFunctionSignature(StructWrapper Func);
+
+	/// @brief Adds the structs and classes @p Member's type string names ("class X*", "struct X"), through containers and delegate signatures.
+	static void CollectNamedStructs(UEProperty Member, std::unordered_set<int32>& OutStructIndices);
 
 	static std::string GetStructPrefixedName(const StructWrapper& Struct);
 	static std::string GetEnumPrefixedName(const EnumWrapper& Enum);
@@ -128,6 +131,8 @@ private: /* utility functions */
 	static std::string GetCycleFixupType(const StructWrapper& Struct, bool bIsForInheritance);
 
 	static std::unordered_map<std::string, UEProperty> GetUnknownProperties();
+
+	static UEClass GetStringToNameOwner();
 
 private:
 	static void GenerateEnumFwdDeclarations(StreamType& ClassOrStructFile, PackageInfoHandle Package, bool bIsClassFile);
