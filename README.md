@@ -151,6 +151,7 @@ UECustomProfiles.push_back(std::make_shared<MyGameProfile>());
 | `OverrideInGenOffsets(FInGenOffsets&)` | Force an engine offset the detector gets wrong |
 | `OverrideInSKOffsets(FInSDKOffsets&)` | Force a size/offset baked into the generated SDK |
 | `GetObjectByIndex(...)` / `GetNameEntryByIndex(...)` / `GetNameEntryString(...)` | The game stores its objects or names in a different structure than the standard layout options can describe |
+| `ResolveNumberedNameRedirect(...)` | FNAME_OUTLINE_NUMBER games whose redirect record isn't a plain int32 index + int32 number |
 | `DisableWideNameEntry()` | Wide name entries should be skipped entirely |
 
 ### Decryption hooks
@@ -169,7 +170,7 @@ the game actually encrypts.
 | `NameStorage` | `Chunk`, `Entry` — chunk/block and name entry addresses, shared by both name layouts |
 | `String` | `UTF8`, `UTF16`, `UTF32` — the name characters |
 | `NameArray` | `NumElements`, `FNameEntry.Index` |
-| `NamePool` | `MaxChunkIndex`, `ByteCursor`, `FNameEntry.Header` |
+| `NamePool` | `MaxChunkIndex`, `ByteCursor`, `FNameEntry.Header`, `FNameEntry.StringAddr` — resolves where an entry's characters actually live, for pools that store them out of line |
 | `FixedObjects` | `Objects`, `NumObjects`, `MaxObjects`, `FUObjectItem.Object` |
 | `ChunkedObjects` | `Objects`, `Chunk`, `NumElements`, `MaxElements`, `MaxChunks`, `NumChunks`, `FUObjectItem.Object` |
 
@@ -218,7 +219,9 @@ These hooks are what the dumper uses to read an encrypted value correctly. A pro
 wants the generated SDK to decrypt the same value at runtime sets the matching
 `Settings.CppGenerator.DecryptionUtils.DecryptXFuncBody` in `OverrideSettings` — see
 [UsingTheSDK.md](UsingTheSDK.md#22-when-the-defaults-are-not-enough) for the full list and the three
-profiles that already do this.
+profiles that already do this. An object pointer spread across the whole `FUObjectItem`, rather than
+held encrypted in its `Object` field, is handled by `Settings.CppGenerator.InSDKUtils.ObjectItemGetObjectFuncBody`
+instead.
 
 ### Examples
 
