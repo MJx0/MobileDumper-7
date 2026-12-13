@@ -39,7 +39,9 @@ namespace UEAnalyzerKitty
 		static_assert(kPtrSize != 8 || (kOffsetBranchData == 0x10 && kOffsetBranchNum == 0x18 && kSizeOfVersion == 0x20), "64-bit FEngineVersion layout changed");
 		static_assert(kPtrSize != 4 || (kOffsetBranchData == 0x0C && kOffsetBranchNum == 0x10 && kSizeOfVersion == 0x18), "32-bit FEngineVersion layout changed");
 
-		/* Wide enough for any real version; beyond this is other data. */
+		/* Wide enough for any real version; beyond this is other data. Fortnite reports 6.0.0. */
+		constexpr uint16_t kMinMajor = 4;
+		constexpr uint16_t kMaxMajor = 6;
 		constexpr uint16_t kMaxMinor = 40;
 		constexpr uint16_t kMaxPatch = 200;
 
@@ -135,7 +137,7 @@ namespace UEAnalyzerKitty
 		{
 			const uint16_t Major = Load<uint16_t>(At + kOffsetMajor);
 
-			if (Major != 4 && Major != 5)
+			if (Major < kMinMajor || Major > kMaxMajor)
 				return false;
 
 			if (Load<uint16_t>(At + kOffsetBasePad) != 0)
@@ -162,12 +164,42 @@ namespace UEAnalyzerKitty
 			if (Load<uint16_t>(At + kOffsetMinor) != Load<uint16_t>(At + kSizeOfVersion + kOffsetMinor))
 				return false;
 
-			if (Load<uint16_t>(At + kSizeOfVersion + kOffsetPatch) != 0)
-				return false;
+			return Load<uint16_t>(At + kSizeOfVersion + kOffsetPatch) == 0;
+		}
 
-			/* An all-zero triple pairs with itself trivially, and zeroed data is everywhere, so a
-			   version that is entirely Major.0.0 carries no evidence. */
-			return Load<uint16_t>(At + kOffsetMinor) != 0 || Load<uint16_t>(At + kOffsetPatch) != 0;
+		/**
+		 * @brief True for a bare Major.0.0 version, which the pair test alone cannot confirm.
+		 *
+		 * A zeroed triple pairs with itself trivially and such data is everywhere. Both structs take
+		 * their branch from the same BuildSettings::GetBranchName(), so a bare pair is accepted only
+		 * when CompatibleWith's branch reads back identical to Current's.
+		 */
+		bool IsBareMajor(const uint8_t* At)
+		{
+			return Load<uint16_t>(At + kOffsetMinor) == 0 && Load<uint16_t>(At + kOffsetPatch) == 0;
+		}
+
+		/// @brief Reads the Branch FString of the version held in @p At, or {} if it is not plausible text.
+		std::string ReadBranch(const IMemory* Memory, const uint8_t* At)
+		{
+			const uintptr_t BranchData = Load<uintptr_t>(At + kOffsetBranchData);
+			const int32_t BranchNum    = Load<int32_t>(At + kOffsetBranchNum);
+			const int32_t BranchMax    = Load<int32_t>(At + kOffsetBranchMax);
+
+			if (BranchNum < kMinBranchLen || BranchNum > kMaxBranchLen || BranchMax < BranchNum || !BranchData)
+				return {};
+
+			uint8_t BranchBytes[kMaxBranchLen * 4] = {};
+
+			/* One read serves either width; the narrower retry covers a UTF-16 branch at the end of
+			   its mapping, which has no second half to read. Which width is right is decided by the
+			   decode, never by the content: a fork may name its branch anything. */
+			size_t Got = Memory->ReadBytes(BranchData, BranchBytes, static_cast<size_t>(BranchNum) * 4);
+
+			if (Got < static_cast<size_t>(BranchNum) * 2)
+				Got = Memory->ReadBytes(BranchData, BranchBytes, static_cast<size_t>(BranchNum) * 2);
+
+			return DecodeBranchAnyWidth(BranchBytes, BranchNum, Got);
 		}
 
 		/**
@@ -186,24 +218,7 @@ namespace UEAnalyzerKitty
 			if (!MatchesBase(Bytes))
 				return false;
 
-			const uintptr_t BranchData = Load<uintptr_t>(Bytes + kOffsetBranchData);
-			const int32_t BranchNum    = Load<int32_t>(Bytes + kOffsetBranchNum);
-			const int32_t BranchMax    = Load<int32_t>(Bytes + kOffsetBranchMax);
-
-			std::string Branch;
-
-			if (BranchNum >= kMinBranchLen && BranchNum <= kMaxBranchLen && BranchMax >= BranchNum && BranchData)
-			{
-				uint8_t BranchBytes[kMaxBranchLen * 4] = {};
-
-				size_t Got = Memory->ReadBytes(BranchData, BranchBytes, static_cast<size_t>(BranchNum) * 4);
-
-				/* A UTF-16 branch at the end of its mapping has no second half to read, so retry narrow. */
-				if (Got < static_cast<size_t>(BranchNum) * 2)
-					Got = Memory->ReadBytes(BranchData, BranchBytes, static_cast<size_t>(BranchNum) * 2);
-
-				Branch = DecodeBranchAnyWidth(BranchBytes, BranchNum, Got);
-			}
+			std::string Branch = ReadBranch(Memory, Bytes);
 
 			if (bRequireBranch && Branch.empty())
 				return false;
@@ -274,6 +289,12 @@ namespace UEAnalyzerKitty
 				if (!ReadVersionAt(Memory, Addr, true, Result))
 					continue;
 
+				if (IsBareMajor(Pair) && ReadBranch(Memory, Pair + kSizeOfVersion) != Result.Branch)
+				{
+					Result = {};
+					continue;
+				}
+
 				if (OutNumCandidates)
 					*OutNumCandidates = 1;
 
@@ -282,7 +303,6 @@ namespace UEAnalyzerKitty
 		}
 
 		std::vector<uint8_t> Chunk;
-		uint8_t BranchBytes[kMaxBranchLen * 4];
 
 		/* The version is constructed into a global, so only writable data can hold it. */
 		Module.ForEachSegment([&](MemRegionInfo Segment) -> bool
@@ -325,36 +345,25 @@ namespace UEAnalyzerKitty
 					const uint16_t Minor = Load<uint16_t>(At + kOffsetMinor);
 					const uint16_t Patch = Load<uint16_t>(At + kOffsetPatch);
 
-					const uintptr_t BranchData = Load<uintptr_t>(At + kOffsetBranchData);
-					const int32_t BranchNum    = Load<int32_t>(At + kOffsetBranchNum);
-					const int32_t BranchMax    = Load<int32_t>(At + kOffsetBranchMax);
-
 					if (NumBranchReads >= kMaxBranchFetches)
 						break;
 
 					NumBranchReads++;
 
-					/* One read serves either width; the narrower retry covers a UTF-16 branch at the
-					   end of its mapping, which has no second half to read. Which width is right is
-					   decided by the decode, never by the content: a fork may name its branch anything. */
-					std::string Branch;
-
-					const bool bBranchPlausible = BranchNum >= kMinBranchLen && BranchNum <= kMaxBranchLen && BranchMax >= BranchNum && BranchData != 0;
-
-					if (bBranchPlausible)
-					{
-						size_t Got = Memory->ReadBytes(BranchData, BranchBytes, static_cast<size_t>(BranchNum) * 4);
-
-						if (Got < static_cast<size_t>(BranchNum) * 2)
-							Got = Memory->ReadBytes(BranchData, BranchBytes, static_cast<size_t>(BranchNum) * 2);
-
-						Branch = DecodeBranchAnyWidth(BranchBytes, BranchNum, Got);
-					}
-
 					/* The pair is structural but weak on its own, so a readable branch is still required
 					   as corroboration - just not a particular one. */
+					std::string Branch = ReadBranch(Memory, At);
+
 					if (Branch.empty())
 						continue;
+
+					if (IsBareMajor(At))
+					{
+						NumBranchReads++;
+
+						if (ReadBranch(Memory, At + kSizeOfVersion) != Branch)
+							continue;
+					}
 
 					NumCandidates++;
 

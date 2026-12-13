@@ -47,7 +47,8 @@ namespace UEAnalyzerKitty
 	 * ordinary data - so a scan match must also be one of the Current/CompatibleWith
 	 * pair FGlobalEngineVersions holds, with a Branch that decodes to printable text.
 	 * The text itself is not tested: forks rename the branch freely. Both TCHAR
-	 * widths are tried, since this runs before the width is known.
+	 * widths are tried, since this runs before the width is known. A bare
+	 * Major.0.0 pair (Fortnite reports 6.0.0) also needs both branches identical.
 	 *
 	 * @param OutNumCandidates Receives the number of confirmed matches. The scan stops
 	 *                         at the first, so this is 1 on success and 0 on failure.
