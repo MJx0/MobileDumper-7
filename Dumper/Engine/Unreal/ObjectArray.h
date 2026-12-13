@@ -27,6 +27,9 @@ public:
 	template <typename UEType = UEObject>
 	static UEType GetByIndex(int32 Index);
 
+	/// @brief True if Address is an object registered in GObjects at the index it reports.
+	static bool IsLiveObject(uintptr_t Address);
+
 	template <typename UEType = UEObject>
 	static UEType FindObject(const std::string& FullName, EClassCastFlags RequiredType = EClassCastFlags::None);
 
@@ -75,7 +78,14 @@ public:
 	    : CurrentObject(ObjectArray().begin()),
 	      ObjectEndIterator(ObjectArray().end())
 	{
-		if (!IsCurrentObjectStruct())
+		// The first object can itself be a struct (a UClass on some games), so its fields count too.
+		if (IsEndIterator())
+			return;
+
+		if (IsCurrentObjectStruct())
+			CollectCurrentStructFields();
+
+		if (Fields.empty())
 			IterateToNextStructWithMembers();
 	}
 
@@ -103,6 +113,7 @@ public:
 private:
 	void IterateToNextStruct();
 	void IterateToNextStructWithMembers();
+	void CollectCurrentStructFields();
 
 private:
 	inline bool CurrenStructHasMoreMembers() const

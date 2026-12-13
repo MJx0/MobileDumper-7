@@ -32,6 +32,17 @@ int32 ObjectArray::Num()
 	return MD7::Globals::GDecryptCallbacks.ChunkedObjects.NumElements({.Address = Addr, .RawValue = MD7::Globals::GMemory->Read<int32>(Addr)});
 }
 
+bool ObjectArray::IsLiveObject(uintptr_t Address)
+{
+	if (!Address || Address % alignof(void*) != 0 || !MD7::Globals::GMemory->IsAddressReadable(Address))
+		return false;
+
+	const UEObject Object(reinterpret_cast<void*>(Address));
+	const int32 Index = Object.GetIndex();
+
+	return Index >= 0 && Index < Num() && GetByIndex(Index).GetAddress() == Object.GetAddress();
+}
+
 template <typename UEType>
 UEType ObjectArray::GetByIndex(int32 Index)
 {
@@ -210,34 +221,42 @@ void AllFFieldIterator::IterateToNextStruct()
 }
 void AllFFieldIterator::IterateToNextStructWithMembers()
 {
-	// Loop, in case we meet a struct wihtout any properties
-	while (!CurrenStructHasMoreMembers())
+	// Structs without any field are skipped; a struct with a single field is not.
+	do
 	{
 		IterateToNextStruct();
-		PropertyIndex = 0;
 
 		if (IsEndIterator())
-			return;
-
-		/*
-		 * Collects every FField in the chain, unfiltered - this iterator only exists to help guess
-		 * FField.Name's own offset (Init_FField_Name), which runs before FFieldClass.CastFlags and
-		 * Property.* are known. Reusing UEStruct::GetProperties() here would classify fields using
-		 * those same not-yet-resolved offsets, making the sample (and the whole guess) depend on
-		 * incidental memory contents. FField.Name sits at the same offset on every FField-derived
-		 * type regardless of which one it is, so an unfiltered sample works just as well.
-		 */
-		Fields.clear();
-
-		std::unordered_set<uintptr_t> VisitedFields;
-
-		for (UEFField Field = GetCurrentStruct().GetChildProperties(); MD7::Globals::GMemory->IsAddressReadable(reinterpret_cast<uintptr_t>(Field.GetAddress())); Field = Field.GetNext())
 		{
-			if (!VisitedFields.insert(reinterpret_cast<uintptr_t>(Field.GetAddress())).second)
-				break;
-
-			Fields.push_back(Field);
+			Fields.clear();
+			PropertyIndex = 0;
+			return;
 		}
+
+		CollectCurrentStructFields();
+	} while (Fields.empty());
+}
+
+void AllFFieldIterator::CollectCurrentStructFields()
+{
+	/*
+	 * Collects every FField in the chain, unfiltered - the offset finders use this iterator before
+	 * FFieldClass.CastFlags and Property.* are known (Init_FField_Name). Reusing UEStruct::GetProperties()
+	 * here would classify fields using those same not-yet-resolved offsets, making the sample depend on
+	 * incidental memory contents. Members of FField itself sit at the same offset on every FField-derived
+	 * type, so an unfiltered sample works just as well.
+	 */
+	PropertyIndex = 0;
+	Fields.clear();
+
+	std::unordered_set<uintptr_t> VisitedFields;
+
+	for (UEFField Field = GetCurrentStruct().GetChildProperties(); MD7::Globals::GMemory->IsAddressReadable(reinterpret_cast<uintptr_t>(Field.GetAddress())); Field = Field.GetNext())
+	{
+		if (!VisitedFields.insert(reinterpret_cast<uintptr_t>(Field.GetAddress())).second)
+			break;
+
+		Fields.push_back(Field);
 	}
 }
 

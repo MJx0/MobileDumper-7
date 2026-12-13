@@ -508,32 +508,25 @@ bool UEField::IsNextValid() const
 	return MD7::Globals::GMemory->IsAddressReadable(reinterpret_cast<uintptr_t>(GetNext().GetAddress()));
 }
 
-std::vector<std::pair<FName, int64>> UEEnum::GetNameValuePairs() const
+namespace
 {
-	// using ValueType = std::conditional_t<sizeof(void*) == 0x8, int64, int32>;
+	// FName's exact size with its 4-byte alignment, so arrays and pairs of it lay out as the target's do.
+	template <int32 Size>
+	struct alignas(0x4) NameOfSize
+	{
+		uint8 Pad[Size];
+	};
 
-	struct alignas(0x4) Name04Byte
+	// The value slot of some UE4.13/4.14 builds: an int64 whose low byte alone is written.
+	struct alignas(alignof(int64)) UInt8As64
 	{
-		uint8 Pad[0x04];
-	};
-	struct alignas(0x4) Name08Byte
-	{
-		uint8 Pad[0x08];
-	};
-	struct alignas(0x4) Name12Byte
-	{
-		uint8 Pad[0x0C];
-	};
-	struct alignas(0x4) Name16Byte
-	{
-		uint8 Pad[0x10];
-	};
-	struct alignas(0x4) UInt8As64
-	{
-		uint8 Bytes[sizeof(void*)];
+		uint8 Bytes[sizeof(int64)];
 		inline operator int64() const { return Bytes[0]; };
 	};
+} // namespace
 
+std::vector<std::pair<FName, int64>> UEEnum::GetNameValuePairs() const
+{
 	static constexpr uintptr_t PointeFlagHasTag = 0x1;
 	static constexpr uintptr_t PointerMaskNoTag = ~0x1;
 
@@ -550,14 +543,21 @@ std::vector<std::pair<FName, int64>> UEEnum::GetNameValuePairs() const
 		const bool bIsNamesPtrTagged   = (TaggedNamesPtr & PointeFlagHasTag) != 0;
 		const uint8* NamesPtr          = reinterpret_cast<uint8*>(TaggedNamesPtr & PointerMaskNoTag);
 
+		/* An untagged pointer holds StaticNamesUTF8, not FNames. See: https://github.com/EpicGames/UnrealEngine/blob/ue5-main/Engine/Source/Runtime/CoreUObject/Public/UObject/Class.h#L3408*/
 		if (!bIsNamesPtrTagged)
 		{
-			/* StaticNamesUTF8 is not supported yet. See: https://github.com/EpicGames/UnrealEngine/blob/ue5-main/Engine/Source/Runtime/CoreUObject/Public/UObject/Class.h#L3408*/
-			MD7::Globals::GLogger.FmtWrite(ELogLevel::Error, "[UEEnum::GetNameValuePairs()]: UEnum::Names pointer is tagged! This is not supported yet!\n");
+			static bool bReported = false;
+			if (!bReported)
+			{
+				bReported = true;
+				MD7::Globals::GLogger.FmtWrite(ELogLevel::Error, "UEEnum::GetNameValuePairs: UEnum::Names holds static UTF-8 names (untagged pointer), which are not supported yet; such enums are emitted without values.\n");
+			}
+
+			return Ret;
 		}
 
-		const uintptr_t ValuesAddr = MD7::Globals::GMemory->Read<uintptr_t>(Object + EnumNamesOffset + 0x8) & PointerMaskNoTag;
-		const int32 NumValues      = MD7::Globals::GMemory->Read<int32>(Object + EnumNamesOffset + 0x10);
+		const uintptr_t ValuesAddr = MD7::Globals::GMemory->Read<uintptr_t>(Object + EnumNamesOffset + sizeof(void*)) & PointerMaskNoTag;
+		const int32 NumValues      = MD7::Globals::GMemory->Read<int32>(Object + EnumNamesOffset + 2 * sizeof(void*));
 
 		for (int32 i = 0; i < NumValues; i++)
 		{
@@ -569,7 +569,7 @@ std::vector<std::pair<FName, int64>> UEEnum::GetNameValuePairs() const
 
 	if (InternalSettings::bIsNewUE5EnumNamesContainer)
 	{
-		return GetNameValuePairsForFNameData(reinterpret_cast<const uintptr_t>(Object), MD7::Globals::GOffsets.UEnum.Names - 0x8, MD7::Globals::GOffsets.FName.SizeOf);
+		return GetNameValuePairsForFNameData(reinterpret_cast<const uintptr_t>(Object), MD7::Globals::GOffsets.UEnum.Names - sizeof(void*), MD7::Globals::GOffsets.FName.SizeOf);
 	}
 
 
@@ -579,9 +579,8 @@ std::vector<std::pair<FName, int64>> UEEnum::GetNameValuePairs() const
 
 		for (int i = 0; i < EnumNameValuePairs.Num(); i++)
 		{
-			const uintptr_t ElemAddr = EnumNameValuePairs.GetElementAddress(i);
-			Ret.push_back({FName(reinterpret_cast<const void*>(ElemAddr)),
-			               MD7::Globals::GMemory->Read<ValueType>(ElemAddr + sizeof(NameType))});
+			Ret.push_back({FName(reinterpret_cast<const void*>(EnumNameValuePairs.GetElementAddress(i))),
+			               static_cast<int64>(EnumNameValuePairs[i].Second)});
 		}
 
 		return Ret;
@@ -600,28 +599,31 @@ std::vector<std::pair<FName, int64>> UEEnum::GetNameValuePairs() const
 		return Ret;
 	};
 
-	if (InternalSettings::bIsEnumNameOnly)
-	{
-		if (InternalSettings::bUseCasePreservingName)
-			return GetNameValuePairs(MD7::Globals::GMemory->Read<TArray<Name16Byte>>(reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UEnum.Names));
+	const uintptr_t NamesAddr = reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UEnum.Names;
 
-		return GetNameValuePairs(MD7::Globals::GMemory->Read<TArray<Name08Byte>>(reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UEnum.Names));
-	}
-	else
+	// The layout follows FName's real size, the same one InializeUEnumSettings classified the enum with.
+	const auto ReadForNameSize = [NamesAddr]<int32 NameSize>() -> std::vector<std::pair<FName, int64>>
 	{
+		using NameType = NameOfSize<NameSize>;
+
+		if (InternalSettings::bIsEnumNameOnly)
+			return GetNameValuePairs(MD7::Globals::GMemory->Read<TArray<NameType>>(NamesAddr));
+
 		/* This only applies very very rarely on weird UE4.13 or UE4.14 games where the devs didn't know what they were doing. */
 		if (InternalSettings::bIsSmallEnumValue)
-		{
-			if (InternalSettings::bUseCasePreservingName)
-				return GetNameValuePairsWithIndex(MD7::Globals::GMemory->Read<TArray<TPair<Name16Byte, UInt8As64>>>(reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UEnum.Names));
+			return GetNameValuePairsWithIndex(MD7::Globals::GMemory->Read<TArray<TPair<NameType, UInt8As64>>>(NamesAddr));
 
-			return GetNameValuePairsWithIndex(MD7::Globals::GMemory->Read<TArray<TPair<Name08Byte, UInt8As64>>>(reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UEnum.Names));
-		}
+		return GetNameValuePairsWithIndex(MD7::Globals::GMemory->Read<TArray<TPair<NameType, int64>>>(NamesAddr));
+	};
 
-		if (InternalSettings::bUseCasePreservingName)
-			return GetNameValuePairsWithIndex(MD7::Globals::GMemory->Read<TArray<TPair<Name16Byte, int64>>>(reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UEnum.Names));
-
-		return GetNameValuePairsWithIndex(MD7::Globals::GMemory->Read<TArray<TPair<Name08Byte, int64>>>(reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UEnum.Names));
+	switch (MD7::Globals::GOffsets.FName.SizeOf)
+	{
+	case 0x4:
+		return ReadForNameSize.template operator()<0x4>();
+	case 0xC:
+		return ReadForNameSize.template operator()<0xC>();
+	default:
+		return ReadForNameSize.template operator()<0x8>();
 	}
 }
 
@@ -633,8 +635,10 @@ std::string UEEnum::GetSingleName(int32 Index) const
 std::string UEEnum::GetEnumPrefixedName() const
 {
 	std::string Temp = GetValidName();
+	if (Temp.empty())
+		return Temp;
 
-	return /*Temp[0] == 'E' ? Temp :*/ 'E' + Temp;
+	return Temp[0] == 'E' ? Temp : 'E' + Temp;
 }
 
 std::string UEEnum::GetEnumTypeAsStr() const
@@ -694,9 +698,31 @@ bool UEStruct::HasType(UEStruct Type) const
 	return false;
 }
 
+std::vector<uintptr_t> UEStruct::GetInheritedChainStarts() const
+{
+	constexpr int32 kMaxSuperDepth = 0x30;
+
+	std::vector<uintptr_t> Starts;
+
+	int32 Depth = 0;
+	for (UEStruct Super = GetSuper(); Depth < kMaxSuperDepth && MD7::Globals::GMemory->IsAddressReadable(reinterpret_cast<uintptr_t>(Super.GetAddress())); Super = Super.GetSuper(), Depth++)
+	{
+		const void* First = InternalSettings::bUseFProperty ? Super.GetChildProperties().GetAddress() : Super.GetChild().GetAddress();
+		if (First)
+			Starts.push_back(reinterpret_cast<uintptr_t>(First));
+	}
+
+	return Starts;
+}
+
 std::vector<UEProperty> UEStruct::GetProperties() const
 {
 	std::vector<UEProperty> Properties;
+
+	// The walk ends where the chain continues into a super's members, which this struct does not own.
+	const std::vector<uintptr_t> InheritedStarts = GetInheritedChainStarts();
+	const auto IsInherited                       = [&InheritedStarts](const void* Field) -> bool
+	{ return std::find(InheritedStarts.begin(), InheritedStarts.end(), reinterpret_cast<uintptr_t>(Field)) != InheritedStarts.end(); };
 
 	// Guards against a corrupted/cyclic Next-chain
 	std::unordered_set<uintptr_t> VisitedFields;
@@ -717,7 +743,7 @@ std::vector<UEProperty> UEStruct::GetProperties() const
 	{
 		for (UEFField Field = GetChildProperties(); MD7::Globals::GMemory->IsAddressReadable(reinterpret_cast<uintptr_t>(Field.GetAddress())); Field = Field.GetNext())
 		{
-			if (!VisitedFields.insert(reinterpret_cast<uintptr_t>(Field.GetAddress())).second)
+			if (!VisitedFields.insert(reinterpret_cast<uintptr_t>(Field.GetAddress())).second || IsInherited(Field.GetAddress()))
 				break;
 
 			if (!Field.IsA(EClassCastFlags::Property))
@@ -732,7 +758,7 @@ std::vector<UEProperty> UEStruct::GetProperties() const
 	}
 	for (UEField Field = GetChild(); MD7::Globals::GMemory->IsAddressReadable(reinterpret_cast<uintptr_t>(Field.GetAddress())); Field = Field.GetNext())
 	{
-		if (!VisitedFields.insert(reinterpret_cast<uintptr_t>(Field.GetAddress())).second)
+		if (!VisitedFields.insert(reinterpret_cast<uintptr_t>(Field.GetAddress())).second || IsInherited(Field.GetAddress()))
 			break;
 
 		if (!Field.IsA(EClassCastFlags::Property))
@@ -791,10 +817,19 @@ bool UEStruct::HasMembers() const
 	if (!Object)
 		return false;
 
+	const std::vector<uintptr_t> InheritedStarts = GetInheritedChainStarts();
+	const auto IsInherited                       = [&InheritedStarts](const void* Field) -> bool
+	{ return std::find(InheritedStarts.begin(), InheritedStarts.end(), reinterpret_cast<uintptr_t>(Field)) != InheritedStarts.end(); };
+
+	std::unordered_set<uintptr_t> VisitedFields;
+
 	if (InternalSettings::bUseFProperty)
 	{
 		for (UEFField Field = GetChildProperties(); MD7::Globals::GMemory->IsAddressReadable(reinterpret_cast<uintptr_t>(Field.GetAddress())); Field = Field.GetNext())
 		{
+			if (!VisitedFields.insert(reinterpret_cast<uintptr_t>(Field.GetAddress())).second || IsInherited(Field.GetAddress()))
+				break;
+
 			if (Field.IsA(EClassCastFlags::Property))
 				return true;
 		}
@@ -803,6 +838,9 @@ bool UEStruct::HasMembers() const
 	{
 		for (UEField Field = GetChild(); MD7::Globals::GMemory->IsAddressReadable(reinterpret_cast<uintptr_t>(Field.GetAddress())); Field = Field.GetNext())
 		{
+			if (!VisitedFields.insert(reinterpret_cast<uintptr_t>(Field.GetAddress())).second || IsInherited(Field.GetAddress()))
+				break;
+
 			if (Field.IsA(EClassCastFlags::Property))
 				return true;
 		}
@@ -1357,12 +1395,12 @@ std::string UEByteProperty::GetCppType() const
 
 uint8 UEBoolProperty::GetFieldMask() const
 {
-	return MD7::Globals::GMemory->Read<PropertyBaseTypes::UBoolPropertyBase>(reinterpret_cast<uintptr_t>(Base) + MD7::Globals::GOffsets.BoolProperty.Base).FieldMask;
+	return MD7::Globals::GMemory->Read<uint8>(reinterpret_cast<uintptr_t>(Base) + MD7::Globals::GOffsets.BoolProperty.Base + MD7::Globals::GOffsets.BoolProperty.FieldMaskIndex);
 }
 
 uint8 UEBoolProperty::GetByteOffset() const
 {
-	return MD7::Globals::GMemory->Read<PropertyBaseTypes::UBoolPropertyBase>(reinterpret_cast<uintptr_t>(Base) + MD7::Globals::GOffsets.BoolProperty.Base).ByteOffset;
+	return MD7::Globals::GMemory->Read<uint8>(reinterpret_cast<uintptr_t>(Base) + MD7::Globals::GOffsets.BoolProperty.Base + MD7::Globals::GOffsets.BoolProperty.ByteOffsetIndex);
 }
 
 uint8 UEBoolProperty::GetBitIndex() const
@@ -1412,7 +1450,7 @@ uint8 UEBoolProperty::GetBitIndex() const
 
 bool UEBoolProperty::IsNativeBool() const
 {
-	return MD7::Globals::GMemory->Read<PropertyBaseTypes::UBoolPropertyBase>(reinterpret_cast<uintptr_t>(Base) + MD7::Globals::GOffsets.BoolProperty.Base).FieldMask == 0xFF;
+	return GetFieldMask() == 0xFF;
 }
 
 std::string UEBoolProperty::GetCppType() const

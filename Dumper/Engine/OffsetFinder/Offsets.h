@@ -7,6 +7,47 @@
 
 #include "Layouts.h"
 
+/// @brief The offset ranges the finders search; FInGenOffsets::GetScanRange narrows the fixed defaults with detected offsets.
+namespace ScanRanges
+{
+	/// @brief The bytes [Min, Max) a class's own members occupy, which bounds every search for one of them.
+	struct FScanRange
+	{
+		int32 Min = 0;
+		int32 Max = 0;
+
+		/// @brief Min rounded up to Alignment, for scans that step by a member's own alignment.
+		int32 AlignedMin(int32 Alignment) const { return Alignment > 0 ? (Min + Alignment - 1) / Alignment * Alignment : Min; }
+
+		/// @brief Last offset a Size-byte member can start at, for scans with an inclusive end.
+		int32 LastStart(int32 Size) const { return Max - Size; }
+	};
+
+	/// @brief The classes whose members the offset finders search, each with its own scan range.
+	enum class EScanClass
+	{
+		UObject,
+		UField,
+		UStruct,
+		UClass,
+		UFunction,
+		UEnum,
+		FField,
+		FFieldClass,
+		Property,
+		PropertySubclass,
+	};
+
+	/// @brief Scales a 64-bit bound to the running architecture; on 32-bit, three quarters of it, aligned to 4.
+	int32 ArchBound(int32 Bound64);
+
+	/// @brief Class's range while nothing better is known; its Max is the widest end any finder of that class needs.
+	FScanRange Default(EScanClass Class);
+
+	/// @brief The UClass whose reflected size bounds Class's members, or nullptr for a class that is not a UObject.
+	const char* ReflectedClassName(EScanClass Class);
+} // namespace ScanRanges
+
 struct FInGenOffsets
 {
 	bool Init(std::string& OutErrorString);
@@ -26,6 +67,7 @@ struct FInGenOffsets
 		int32 Next               = -1;
 		int32 Name               = -1;
 		int32 EditorOnlyMetadata = -1;
+		int32 Flags              = -1;
 	} FField;
 
 	struct
@@ -97,6 +139,12 @@ struct FInGenOffsets
 	struct
 	{
 		int32 Base = -1;
+
+		/// Position of each field within the 4 bytes at Base; some games store them reordered.
+		uint8 FieldSizeIndex  = 0;
+		uint8 ByteOffsetIndex = 1;
+		uint8 ByteMaskIndex   = 2;
+		uint8 FieldMaskIndex  = 3;
 	} BoolProperty;
 
 	struct
@@ -155,6 +203,10 @@ struct FInGenOffsets
 		int32 StructMemory = sizeof(void*);
 	} FInstancedStruct;
 
+	/// @brief Where to search for a member of Class: the class's default range, narrowed by the end of
+	///        its base's members found so far and, once UStruct.Size is known, by the reflected sizes.
+	ScanRanges::FScanRange GetScanRange(ScanRanges::EScanClass Class) const;
+
 	/* UObject */
 	bool Init_UObject_Flags();
 	bool Init_UObject_Index();
@@ -175,6 +227,10 @@ struct FInGenOffsets
 	bool Init_FField_Owner();
 	bool Init_FField_Next();
 	bool Init_FField_EditorOnlyMetaData();
+	bool Init_FField_Flags();
+
+	/// @brief Whether [Offset, Offset + Size) overlaps none of the FField members found so far.
+	bool IsFreeFFieldSlot(int32 Offset, int32 Size) const;
 
 	/* FFieldClass */
 	bool Init_FFieldClass_Name();
@@ -289,6 +345,11 @@ struct FInSDKOffsets
 		int32 SizeOf = -1;
 	} MulticastInlineDelegateProperty;
 
+	struct
+	{
+		int32 SerialNumber = -1;
+	} FUObjectItem;
+
 	void Init();
 
 private:
@@ -300,19 +361,12 @@ private:
 	void InitTDelegateSize();
 	void InitFFieldPathSize();
 	void InitTMulticastInlineDelegateSize();
+	void InitObjectItemSerialNumber();
 	void InitProcessEvent();
 };
 
 namespace PropertyBaseTypes
 {
-	struct UBoolPropertyBase
-	{
-		uint8 FieldSize;
-		uint8 ByteOffset;
-		uint8 ByteMask;
-		uint8 FieldMask;
-	};
-
 	struct UMapPropertyBase
 	{
 		void* KeyProperty;

@@ -1,13 +1,17 @@
 #include "Offsets.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstring>
+#include <functional>
 #include <random>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "../../Architecture/IArchDecoder.h"
 #include "../../Memory/IMemory.h"
+#include "../../Profile/IProfile.h"
 #include "../../Utils/Logger.h"
 #include "../../Utils/Utils.h"
 #include "../Unreal/NameArray.h"
@@ -15,6 +19,9 @@
 
 #include "DecryptCallbacks.h"
 #include "OffsetFinder.h"
+
+using ScanRanges::EScanClass;
+using ScanRanges::FScanRange;
 
 namespace MD7::Globals
 {
@@ -24,6 +31,18 @@ namespace MD7::Globals
 	FInGenOffsets GOffsets{};
 	FInSDKOffsets GInSDKOffsets{};
 }
+
+// Enum used to detect the UEnum::Names layout; kept so the detection can be redone once FName's size is final.
+static const void* GEnumLayoutSample = nullptr;
+
+// Stand-in of exactly FName's size; TPair pads it to int64's alignment the same way the target (same architecture) does.
+template <int32 Size>
+struct FNameOfSize
+{
+	uint8 Pad[Size];
+};
+
+void InializeUEnumSettings(const void* EnumObj, const uint32_t UEnumNumValuesOffset);
 
 bool FInGenOffsets::Init(std::string& OutErrorString)
 {
@@ -154,6 +173,12 @@ bool FInGenOffsets::Init(std::string& OutErrorString)
 	kINIT_UE_OFFSET(Property.Offset_Internal, true, Init_Property_OffsetInternal(), OffsetFinder::OffsetNotFound);
 	kINIT_UE_OFFSET(Property.PropertyFlags, true, Init_Property_PropertyFlags(), OffsetFinder::OffsetNotFound);
 
+	// Bounded by the FProperty members above, which mark where the FField part ends.
+	if (InternalSettings::bUseFProperty)
+	{
+		kINIT_UE_OFFSET(FField.Flags, false, Init_FField_Flags(), OffsetFinder::OffsetNotFound);
+	}
+
 	kINIT_UE_OFFSET(BoolProperty.Base, true, Init_BoolProperty_Base(), OffsetFinder::OffsetNotFound);
 
 	kINIT_UE_OFFSET(EnumProperty.Base, true, Init_EnumProperty_Base(), BoolProperty.Base);
@@ -176,7 +201,12 @@ bool FInGenOffsets::Init(std::string& OutErrorString)
 
 	{
 		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "(Late) Initializing FName...\n");
+		const int32 EarlyFNameSize = this->FName.SizeOf;
 		this->PostInit_FName();
+
+		// UEnum::Names pairs hold an FName, so their layout was read with the early FName size.
+		if (this->FName.SizeOf != EarlyFNameSize && GEnumLayoutSample && this->UEnum.Names != OffsetFinder::OffsetNotFound)
+			InializeUEnumSettings(GEnumLayoutSample, this->UEnum.Names + static_cast<int32>(sizeof(void*)));
 	}
 
 	if (InternalSettings::bUseFProperty)
@@ -196,6 +226,157 @@ bool FInGenOffsets::Init(std::string& OutErrorString)
 #undef kINIT_UE_OFFSET
 }
 
+namespace ScanRanges
+{
+	/*
+	 * A 32-bit layout is 0.57-0.75 of its 64-bit size: pointers halve, FName and integer fields do
+	 * not. Three quarters of a 64-bit bound keeps at least the same headroom on 32-bit.
+	 */
+	int32 ArchBound(int32 Bound64)
+	{
+		return sizeof(void*) == 8 ? Bound64 : Utils::Memory::AlignUp(Bound64 * 3 / 4, 4);
+	}
+
+	FScanRange Default(EScanClass Class)
+	{
+		constexpr int32 PtrSize = static_cast<int32>(sizeof(void*));
+
+		switch (Class)
+		{
+		case EScanClass::UObject:
+			return {PtrSize, ArchBound(0x60)};
+		case EScanClass::UField:
+			return {OffsetFinder::DefaultUObjectSize, ArchBound(0x68)};
+		case EScanClass::UStruct:
+			return {OffsetFinder::DefaultUObjectSize, ArchBound(0x1A0)};
+		case EScanClass::UClass:
+			return {OffsetFinder::DefaultUObjectSize, ArchBound(0x400)};
+		case EScanClass::UFunction:
+			return {OffsetFinder::DefaultUObjectSize, ArchBound(0x1A0)};
+		case EScanClass::UEnum:
+			return {OffsetFinder::DefaultUObjectSize, ArchBound(0x1A0)};
+		case EScanClass::FField:
+			return {PtrSize, ArchBound(0x50)};
+		case EScanClass::FFieldClass:
+			return {0, ArchBound(0x40)};
+		case EScanClass::Property:
+			return {OffsetFinder::DefaultUObjectSize, ArchBound(0x1A0)};
+		case EScanClass::PropertySubclass:
+			return {OffsetFinder::DefaultUObjectSize, ArchBound(0x1A0)};
+		}
+
+		return {0, ArchBound(0x1A0)};
+	}
+
+	const char* ReflectedClassName(EScanClass Class)
+	{
+		switch (Class)
+		{
+		case EScanClass::UObject:
+			return "Object";
+		case EScanClass::UField:
+			return "Field";
+		case EScanClass::UStruct:
+			return "Struct";
+		case EScanClass::UClass:
+			return "Class";
+		case EScanClass::UFunction:
+			return "Function";
+		case EScanClass::UEnum:
+			return "Enum";
+		default:
+			return nullptr;
+		}
+	}
+} // namespace ScanRanges
+
+FScanRange FInGenOffsets::GetScanRange(EScanClass Class) const
+{
+	constexpr int32 PtrSize = static_cast<int32>(sizeof(void*));
+
+	// Larger than any engine class; a reflected size beyond it was read from the wrong field.
+	constexpr int32 kMaxReflectedClassSize = 0x1000;
+
+	const auto EndOf = [](int32 Offset, int32 Size) -> int32
+	{ return Offset == OffsetFinder::OffsetNotFound ? 0 : Offset + Size; };
+
+	const int32 UObjectEnd = std::max({EndOf(UObject.Vft, PtrSize), EndOf(UObject.Class, PtrSize), EndOf(UObject.Outer, PtrSize),
+	                                   EndOf(UObject.Index, sizeof(int32)), EndOf(UObject.Flags, sizeof(int32)), EndOf(UObject.Name, FName.SizeOf)});
+
+	const int32 UFieldEnd = std::max(UObjectEnd, EndOf(UField.Next, PtrSize));
+
+	const int32 StructBaseChainSize = Utils::Memory::AlignUp(PtrSize + static_cast<int32>(sizeof(int32)), PtrSize);
+	const int32 UStructEnd          = std::max({UFieldEnd, EndOf(UStruct.SuperStruct, PtrSize), EndOf(UStruct.Children, PtrSize), EndOf(UStruct.ChildProperties, PtrSize),
+	                                            EndOf(UStruct.Size, sizeof(int32)), EndOf(UStruct.MinAlignment, sizeof(int16)), EndOf(UStruct.StructBaseChain, StructBaseChainSize)});
+
+	// Owner counts as one pointer, the smallest FFieldVariant.
+	const int32 FFieldEnd = std::max({EndOf(FField.Vft, PtrSize), EndOf(FField.Class, PtrSize), EndOf(FField.Owner, PtrSize), EndOf(FField.Next, PtrSize),
+	                                  EndOf(FField.Name, FName.SizeOf), EndOf(FField.EditorOnlyMetadata, PtrSize)});
+
+	const int32 PropertyBaseEnd = InternalSettings::bUseFProperty ? FFieldEnd : UFieldEnd;
+	const int32 PropertyEnd     = std::max({PropertyBaseEnd, EndOf(Property.ElementSize, sizeof(int32)), EndOf(Property.ArrayDim, InternalSettings::bUseUint8ArrayDim ? sizeof(uint8) : sizeof(int32)),
+	                                        EndOf(Property.Offset_Internal, sizeof(int32)), EndOf(Property.PropertyFlags, sizeof(uint64))});
+
+	// A derived class's members follow every member of its base.
+	int32 BaseEnd = 0;
+	switch (Class)
+	{
+	case EScanClass::UField:
+		BaseEnd = UObjectEnd;
+		break;
+	case EScanClass::UStruct:
+	case EScanClass::UEnum:
+		BaseEnd = UFieldEnd;
+		break;
+	case EScanClass::UClass:
+	case EScanClass::UFunction:
+		BaseEnd = UStructEnd;
+		break;
+	case EScanClass::Property:
+		BaseEnd = PropertyBaseEnd;
+		break;
+	case EScanClass::PropertySubclass:
+		BaseEnd = PropertyEnd;
+		break;
+	default:
+		break;
+	}
+
+	const FScanRange Default = ScanRanges::Default(Class);
+	FScanRange Range         = {std::max(Default.Min, BaseEnd), Default.Max};
+
+	// Once sizes can be read, a class's own members lie between its super's size and its own.
+	// FindClassFast reads names (UObject.Name) and checks IsA (UObject.Class, UClass.CastFlags);
+	// GetSuper and GetStructSize read UStruct.SuperStruct and UStruct.Size.
+	const bool bCanReadReflection = UObject.Name != OffsetFinder::OffsetNotFound && UObject.Class != OffsetFinder::OffsetNotFound &&
+	                                UClass.CastFlags != OffsetFinder::OffsetNotFound && UStruct.SuperStruct != OffsetFinder::OffsetNotFound &&
+	                                UStruct.Size != OffsetFinder::OffsetNotFound;
+
+	const char* ReflectedName = ScanRanges::ReflectedClassName(Class);
+	if (ReflectedName && bCanReadReflection)
+	{
+		UEStruct Reflected = ObjectArray::FindClassFast(ReflectedName);
+		if (!Reflected && Class == EScanClass::UStruct)
+			Reflected = ObjectArray::FindClassFast("struct");
+
+		if (Reflected)
+		{
+			const UEStruct Super    = Reflected.GetSuper();
+			const int32 SelfSize    = Reflected.GetStructSize();
+			const int32 SuperSize   = Super ? Super.GetStructSize() : 0;
+			const int32 ReflectedMin = std::max(Range.Min, SuperSize);
+
+			if (SuperSize >= 0 && SuperSize < SelfSize && SelfSize <= kMaxReflectedClassSize && ReflectedMin < SelfSize)
+				Range = {ReflectedMin, SelfSize};
+		}
+	}
+
+	if (Class == EScanClass::Property && Property.SizeOf != OffsetFinder::OffsetNotFound && Property.SizeOf > Range.Min)
+		Range.Max = Property.SizeOf;
+
+	return Range;
+}
+
 /* UObject */
 bool FInGenOffsets::Init_UObject_Flags()
 {
@@ -206,15 +387,19 @@ bool FInGenOffsets::Init_UObject_Flags()
 	/* We're looking for a commonly occuring flag and this number basically defines the minimum number that counts ad "commonly occuring". */
 	constexpr auto MinNumFlagValuesRequiredAtOffset = 0xA0;
 
-	for (int i = 0; i < 0x20; i++)
+	const FScanRange Range = GetScanRange(EScanClass::UObject);
+
+	// Matches the 0x100-object sample the cross-check below uses: needs at least one
+	// anchor object whose real Flags value happens to be 0x43 to scan from.
+	for (int i = 0; i < 0x100; i++)
 	{
-		int Offset = 0x0;
+		int Offset = Range.Min;
 		while (Offset != OffsetFinder::OffsetNotFound)
 		{
 			void* Ptr = ObjectArray::GetByIndex(i).GetAddress();
 
 			// Look for 0x43 in this object, as it is a really common value for UObject::Flags
-			Offset = OffsetFinder::FindOffset(std::vector{std::pair{Ptr, EnumFlagValueToSearch}}, Offset, OffsetFinder::DefaultMaxOffsetScan, FDecryptFn<int32>([](const FDecryptContext<int32>& Context)
+			Offset = OffsetFinder::FindOffset(std::vector{std::pair{Ptr, EnumFlagValueToSearch}}, Offset, Range.Max, FDecryptFn<int32>([](const FDecryptContext<int32>& Context)
 			{ return static_cast<int32>(MD7::Globals::GDecryptCallbacks.UObject.Flags({.Address = Context.Address, .RawValue = static_cast<EObjectFlags>(Context.RawValue)})); }));
 
 			if (Offset == OffsetFinder::OffsetNotFound)
@@ -242,6 +427,69 @@ bool FInGenOffsets::Init_UObject_Flags()
 				this->UObject.Flags = Offset;
 				return true;
 			}
+
+			// FindOffset searches inclusively from Offset, so a rejected match would
+			// otherwise be found again at the same Offset forever.
+			Offset += 4;
+		}
+	}
+
+	// Fallback for a game whose objects have more varied flag combinations than any
+	// one literal value dominating - the search above then never finds a match at
+	// all. Flags and Index are the two 4-byte fields immediately after the vtable in
+	// every known UE layout, in one order or the other, so once Index is known this
+	// tries its immediate neighbor directly instead of a blind full-range rescan.
+	if (this->UObject.Index != OffsetFinder::OffsetNotFound)
+	{
+		// Generous upper bound on a real EObjectFlags value (covers every known RF_*
+		// bit through RF_HasExternalPackage), wide enough that a loaded, not just a
+		// freshly-constructed, object's flags still pass.
+		constexpr int32 kMaxPlausibleFlagsValue = 0x10000000;
+		// A real bitmask recurs across many objects; a hash, pointer fragment or
+		// per-object counter adjacent to Index would not - this is the ceiling on
+		// how many distinct combinations 0x100 samples can plausibly produce.
+		constexpr size_t kMaxPlausibleDistinctValues = 64;
+
+		const int32 Candidates[] = {this->UObject.Index + 4, this->UObject.Index - 4};
+
+		for (int32 Candidate : Candidates)
+		{
+			if (Candidate < 0 || Candidate == this->UObject.Index)
+				continue;
+
+			int32 Sampled = 0;
+			int32 InRange = 0;
+			std::vector<int32> DistinctValues;
+
+			int Counter = 0;
+			for (UEObject Obj : ObjectArray())
+			{
+				if (Counter++ == 0x100)
+					break;
+
+				const uintptr_t FlagsAddr = reinterpret_cast<uintptr_t>(Obj.GetAddress()) + Candidate;
+				const int32 Value         = static_cast<int32>(MD7::Globals::GDecryptCallbacks.UObject.Flags({.Address = FlagsAddr, .RawValue = MD7::Globals::GMemory->Read<EObjectFlags>(FlagsAddr)}));
+
+				Sampled++;
+
+				if (Value < 0 || Value >= kMaxPlausibleFlagsValue)
+					continue;
+
+				InRange++;
+
+				if (std::find(DistinctValues.begin(), DistinctValues.end(), Value) == DistinctValues.end())
+					DistinctValues.push_back(Value);
+			}
+
+			// A real Flags field is small for every object, but unlike a constant
+			// field that happens to also be small, not every object shares the exact
+			// same combination; unlike a hash or counter, it doesn't produce a
+			// near-unique value per object either.
+			if (Sampled > 0 && InRange == Sampled && DistinctValues.size() > 1 && DistinctValues.size() <= kMaxPlausibleDistinctValues)
+			{
+				this->UObject.Flags = Candidate;
+				return true;
+			}
 		}
 	}
 
@@ -257,7 +505,9 @@ bool FInGenOffsets::Init_UObject_Index()
 	Infos.emplace_back(ObjectArray::GetByIndex(0x055).GetAddress(), 0x055);
 	Infos.emplace_back(ObjectArray::GetByIndex(0x123).GetAddress(), 0x123);
 
-	this->UObject.Index = OffsetFinder::FindOffset<4>(Infos, sizeof(void*), OffsetFinder::DefaultMaxOffsetScan, MD7::Globals::GDecryptCallbacks.UObject.Index); // Skip VTable
+	const FScanRange Range = GetScanRange(EScanClass::UObject);
+
+	this->UObject.Index = OffsetFinder::FindOffset<4>(Infos, Range.Min, Range.Max, MD7::Globals::GDecryptCallbacks.UObject.Index);
 	return this->UObject.Index != OffsetFinder::OffsetNotFound;
 }
 
@@ -297,10 +547,13 @@ bool FInGenOffsets::Init_UObject_Class()
 	const uint8_t* const ObjA = static_cast<const uint8_t*>(ObjectArray::GetByIndex(0x055).GetAddress());
 	const uint8_t* const ObjB = static_cast<const uint8_t*>(ObjectArray::GetByIndex(0x123).GetAddress());
 
-	int32_t Offset = 0;
+	const FScanRange Range = GetScanRange(EScanClass::UObject);
+	const int32 PtrSize    = static_cast<int32>(sizeof(void*));
+
+	int32_t Offset = Range.AlignedMin(PtrSize) - PtrSize;
 	while (Offset != OffsetFinder::OffsetNotFound)
 	{
-		Offset = OffsetFinder::GetValidPointerOffset<true>(ObjA, ObjB, Offset + sizeof(void*), 0x50, false, MD7::Globals::GDecryptCallbacks.UObject.Class);
+		Offset = OffsetFinder::GetValidPointerOffset<true>(ObjA, ObjB, Offset + PtrSize, Range.LastStart(PtrSize), false, MD7::Globals::GDecryptCallbacks.UObject.Class);
 
 		if (IsValidCyclicUClassPtrOffset(ObjA, ObjB, Offset))
 		{
@@ -329,9 +582,9 @@ bool FInGenOffsets::Init_UObject_Name()
 	};
 
 	// A reordered build pushes Name well past the stock 0x18; one ships it at 0x48.
-	constexpr int32 kNameScanEnd = 0x58;
+	const FScanRange Range = GetScanRange(EScanClass::UObject);
 
-	this->UObject.Name = OffsetFinder::FindNameOffsetForSomeClass(IsPotentiallyValidOffset, ObjectArray().begin(), ObjectArray().end(), kNameScanEnd, ObjectArray::Num());
+	this->UObject.Name = OffsetFinder::FindNameOffsetForSomeClass(IsPotentiallyValidOffset, ObjectArray().begin(), ObjectArray().end(), Range.LastStart(sizeof(int32)), ObjectArray::Num());
 	return this->UObject.Name != OffsetFinder::OffsetNotFound;
 }
 
@@ -347,6 +600,9 @@ bool FInGenOffsets::Init_UObject_Outer()
 
 	int32_t LowestFoundOffset = 0xFFFF;
 
+	const FScanRange Range = GetScanRange(EScanClass::UObject);
+	const int32 PtrSize    = static_cast<int32>(sizeof(void*));
+
 	const int32 NumObjects = ObjectArray::Num();
 	if (NumObjects < 2)
 		return false;
@@ -358,7 +614,7 @@ bool FInGenOffsets::Init_UObject_Outer()
 	// loop a few times in case we accidentally choose a UPackage (which doesn't have an Outer) to find Outer
 	for (int i = 0; i < 0x10; i++)
 	{
-		int32_t Offset = 0;
+		int32_t Offset = Range.AlignedMin(PtrSize) - PtrSize;
 
 		const int32_t IndexA = Dist(Rng);
 		int32_t IndexB       = Dist(Rng);
@@ -370,7 +626,7 @@ bool FInGenOffsets::Init_UObject_Outer()
 
 		while (Offset != OffsetFinder::OffsetNotFound)
 		{
-			Offset = OffsetFinder::GetValidPointerOffset(ObjA, ObjB, Offset + sizeof(void*), 0x50, false, MD7::Globals::GDecryptCallbacks.UObject.Outer);
+			Offset = OffsetFinder::GetValidPointerOffset(ObjA, ObjB, Offset + PtrSize, Range.LastStart(PtrSize), false, MD7::Globals::GDecryptCallbacks.UObject.Outer);
 
 			// Make sure we didn't re-find the Class offset or Index (if the Index filed is a valid pionter for some reason).
 			if (Offset != this->UObject.Class && Offset != this->UObject.Index)
@@ -486,6 +742,13 @@ void FInGenOffsets::PostInit_FName()
 
 	const int32 FNameSize = PlayerStart.FindMember("PlayerStartTag").GetSize();
 
+	// Without the reference property there's nothing to correct with; keep the statistical detection.
+	if (FNameSize <= 0)
+	{
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Warning, "PostInit_FName: PlayerStart.PlayerStartTag not found, keeping early FName detection.\n");
+		return;
+	}
+
 	/* Nothing to do for us, everything is fine! */
 	if (this->FName.SizeOf == FNameSize)
 	{
@@ -577,9 +840,10 @@ bool FInGenOffsets::Init_UField_Next()
 		return false;
 	}
 
-	const auto HighestUObjectOffset = std::max({this->UObject.Index, this->UObject.Name, this->UObject.Flags, this->UObject.Outer, this->UObject.Class});
+	const FScanRange Range = GetScanRange(EScanClass::UField);
+	const int32 PtrSize    = static_cast<int32>(sizeof(void*));
 
-	this->UField.Next = OffsetFinder::GetValidPointerOffset(ChildA, ChildB, Utils::Memory::AlignUp(HighestUObjectOffset + 0x4, static_cast<int>(sizeof(void*))), 0x60);
+	this->UField.Next = OffsetFinder::GetValidPointerOffset(ChildA, ChildB, Range.AlignedMin(PtrSize), Range.LastStart(PtrSize));
 	return this->UField.Next != OffsetFinder::OffsetNotFound;
 }
 
@@ -588,32 +852,37 @@ bool FInGenOffsets::Init_FField_Name()
 {
 	this->FField.Name = OffsetFinder::OffsetNotFound;
 
-	UEFField GuidChild   = ObjectArray::FindStructFast("Guid").GetChildProperties();
-	UEFField VectorChild = ObjectArray::FindStructFast("Vector").GetChildProperties();
-
-	for (int32 Off = 0; Off < 0x40; Off += 4)
-	{
-		std::string GuidChildName   = GuidChild.GetName();
-		std::string VectorChildName = VectorChild.GetName();
-
-		if ((GuidChildName == "A" || GuidChildName == "D") && (VectorChildName == "X" || VectorChildName == "Z"))
-		{
-			this->FField.Name = Off;
-			return true;
-		}
-	}
-
 	auto IsPotentiallyValidOffset = [this](int32 Offset) -> bool
 	{
 		// Make sure 0x4 aligned Offsets are neither the start, nor the middle of a pointer-member. Irrelevant for 32-bit, because the 2nd check will be 0x2 aligned then.
 		return Offset != this->FField.Class && Offset != (this->FField.Class + int32(sizeof(void*) / 2)) && Offset != this->FField.Owner && Offset != (this->FField.Owner + int32(sizeof(void*) / 2)) && Offset != this->FField.Next && Offset != (this->FField.Next + int32(sizeof(void*) / 2)) && Offset != this->FField.Vft && Offset != int32(this->FField.Vft + (sizeof(void*) / 2));
 	};
 
+	UEFField GuidChild   = ObjectArray::FindStructFast("Guid").GetChildProperties();
+	UEFField VectorChild = ObjectArray::FindStructFast("Vector").GetChildProperties();
+
+	const FScanRange Range = GetScanRange(EScanClass::FField);
+
+	// GetName() reads at FField.Name, so each candidate has to be applied before reading.
+	for (int32 Off = Range.AlignedMin(sizeof(int32)); Off <= Range.LastStart(sizeof(int32)); Off += 4)
+	{
+		if (!IsPotentiallyValidOffset(Off))
+			continue;
+
+		this->FField.Name = Off;
+
+		const std::string GuidChildName   = GuidChild.GetName();
+		const std::string VectorChildName = VectorChild.GetName();
+
+		if ((GuidChildName == "A" || GuidChildName == "D") && (VectorChildName == "X" || VectorChildName == "Z"))
+			return true;
+	}
+
+	this->FField.Name = OffsetFinder::OffsetNotFound;
+
 	AllFFieldIterator TmpIt;
 
-	constexpr int32 kNameScanEnd = 0x40;
-
-	this->FField.Name = OffsetFinder::FindNameOffsetForSomeClass(IsPotentiallyValidOffset, TmpIt.begin(), TmpIt.end(), kNameScanEnd, ObjectArray::Num());
+	this->FField.Name = OffsetFinder::FindNameOffsetForSomeClass(IsPotentiallyValidOffset, TmpIt.begin(), TmpIt.end(), Range.LastStart(sizeof(int32)), ObjectArray::Num());
 	return this->FField.Name != OffsetFinder::OffsetNotFound;
 }
 
@@ -621,11 +890,52 @@ bool FInGenOffsets::Init_FField_Class()
 {
 	this->FField.Class = OffsetFinder::OffsetNotFound;
 
-	const UEFField GuidChild   = ObjectArray::FindStructFast("Guid").GetChildProperties();
-	const UEFField VectorChild = ObjectArray::FindStructFast("Vector").GetChildProperties();
+	const UEStruct Guid        = ObjectArray::FindStructFast("Guid");
+	const UEStruct Vector      = ObjectArray::FindStructFast("Vector");
+	const UEFField GuidChild   = Guid.GetChildProperties();
+	const UEFField VectorChild = Vector.GetChildProperties();
 
-	this->FField.Class = OffsetFinder::GetValidPointerOffset<false>(GuidChild.GetAddress(), VectorChild.GetAddress(), sizeof(void*), 0x30, true);
-	return this->FField.Class != OffsetFinder::OffsetNotFound;
+	const FScanRange Range = GetScanRange(EScanClass::FField);
+	const int32 PtrSize    = static_cast<int32>(sizeof(void*));
+
+	// Properties can live in module memory too (statically allocated), so Next also points into the module.
+	// Next targets a sibling property, which carries the owning struct (plain or |1) in its Owner field; a
+	// shared FFieldClass never does.
+	// The Owner field itself (struct address, plain or |1) also points into module memory and is skipped too.
+	auto PointsToSibling = [&Range](const void* Field, int32 Offset, const void* OwnerStruct) -> bool
+	{
+		const uintptr_t Target = MD7::Globals::GMemory->Read<uintptr_t>(reinterpret_cast<uintptr_t>(Field) + Offset);
+		const uintptr_t Owner  = reinterpret_cast<uintptr_t>(OwnerStruct);
+
+		if (Target == Owner || Target == (Owner | 0x1))
+			return true;
+
+		for (int32 Off = Range.AlignedMin(PtrSize); Off <= Range.LastStart(PtrSize); Off += PtrSize)
+		{
+			const uintptr_t Value = MD7::Globals::GMemory->Read<uintptr_t>(Target + Off);
+			if (Value == Owner || Value == (Owner | 0x1))
+				return true;
+		}
+
+		return false;
+	};
+
+	for (int32 Start = Range.AlignedMin(PtrSize); Start <= Range.LastStart(PtrSize); Start += PtrSize)
+	{
+		const int32 Offset = OffsetFinder::GetValidPointerOffset<false>(GuidChild.GetAddress(), VectorChild.GetAddress(), Start, Range.LastStart(PtrSize), true);
+		if (Offset == OffsetFinder::OffsetNotFound)
+			break;
+
+		if (!PointsToSibling(GuidChild.GetAddress(), Offset, Guid.GetAddress()) && !PointsToSibling(VectorChild.GetAddress(), Offset, Vector.GetAddress()))
+		{
+			this->FField.Class = Offset;
+			return true;
+		}
+
+		Start = Offset;
+	}
+
+	return false;
 }
 
 bool FInGenOffsets::Init_FField_Owner()
@@ -655,7 +965,10 @@ bool FInGenOffsets::Init_FField_Owner()
 	if (!GuidAddr || !VectorAddr || !ColorAddr)
 		return false;
 
-	for (int32 Off = static_cast<int32>(sizeof(void*)); Off <= 0x38; Off += static_cast<int32>(sizeof(void*)))
+	const FScanRange Range = GetScanRange(EScanClass::FField);
+	const int32 PtrSize    = static_cast<int32>(sizeof(void*));
+
+	for (int32 Off = Range.AlignedMin(PtrSize); Off <= Range.LastStart(PtrSize); Off += PtrSize)
 	{
 		if (Off == this->FField.Class)
 			continue;
@@ -699,7 +1012,10 @@ bool FInGenOffsets::Init_FField_Next()
 	const void* GuidChildren   = ObjectArray::FindStructFast("Guid").GetChildProperties().GetAddress();
 	const void* VectorChildren = ObjectArray::FindStructFast("Vector").GetChildProperties().GetAddress();
 
-	for (int32 Off = static_cast<int32>(sizeof(void*)); Off <= 0x48; Off += static_cast<int32>(sizeof(void*)))
+	const FScanRange Range = GetScanRange(EScanClass::FField);
+	const int32 PtrSize    = static_cast<int32>(sizeof(void*));
+
+	for (int32 Off = Range.AlignedMin(PtrSize); Off <= Range.LastStart(PtrSize); Off += PtrSize)
 	{
 		// Class and Owner are also valid vtable-bearing pointers — skip both to avoid false positives.
 		if (Off == this->FField.Class || Off == this->FField.Owner)
@@ -721,20 +1037,46 @@ bool FInGenOffsets::Init_FField_Next()
 	return false;
 }
 
+bool FInGenOffsets::IsFreeFFieldSlot(int32 Offset, int32 Size) const
+{
+	const int32 PtrSize   = static_cast<int32>(sizeof(void*));
+	const int32 OwnerSize = InternalSettings::bUseMaskForFieldOwner ? PtrSize : 2 * PtrSize;
+
+	const std::pair<int32, int32> KnownMembers[] = {
+	    {this->FField.Vft, PtrSize},
+	    {this->FField.Class, PtrSize},
+	    {this->FField.Owner, OwnerSize},
+	    {this->FField.Next, PtrSize},
+	    {this->FField.Name, this->FName.SizeOf},
+	    {this->FField.EditorOnlyMetadata, PtrSize},
+	    {this->FField.Flags, static_cast<int32>(sizeof(uint32))},
+	};
+
+	for (const auto& [Start, MemberSize] : KnownMembers)
+	{
+		if (Start != OffsetFinder::OffsetNotFound && Offset < Start + MemberSize && Offset + Size > Start)
+			return false;
+	}
+	return true;
+}
+
 bool FInGenOffsets::Init_FField_EditorOnlyMetaData()
 {
 	this->FField.EditorOnlyMetadata = OffsetFinder::OffsetNotFound;
 
 	const UEFField GuidChild1 = ObjectArray::FindStructFast("Guid").GetChildProperties();
-	const UEFField GuidChild2 = GuidChild1.GetNext();
+	const UEFField GuidChild2 = GuidChild1 ? GuidChild1.GetNext() : UEFField();
+
+	if (!GuidChild1 || !GuidChild2)
+		return false;
 
 	auto IsPotentiallyValidOffset = [this](int32 Offset) -> bool
 	{
-		// Make sure 0x4 aligned Offsets are neither the start, nor the middle of a pointer-member. Irrelevant for 32-bit, because the 2nd check will be 0x2 aligned then.
-		return Offset != this->FField.Class && Offset != (this->FField.Class + int32(sizeof(void*) / 2)) && Offset != this->FField.Owner && Offset != (this->FField.Owner + int32(sizeof(void*) / 2)) && Offset != this->FField.Next && Offset != (this->FField.Next + int32(sizeof(void*) / 2)) && Offset != this->FField.Vft && Offset != (this->FField.Vft + int32(sizeof(void*) / 2)) && Offset != this->FField.Name && Offset != (this->FField.Name + this->FName.SizeOf);
+		return IsFreeFFieldSlot(Offset, static_cast<int32>(sizeof(void*)));
 	};
 
-	int32 StartingOffset = 0x8;
+	const FScanRange Range = GetScanRange(EScanClass::FField);
+	int32 StartingOffset   = Range.AlignedMin(sizeof(void*));
 
 	// Only pay attention to the 0x8 aligned size-options of FName, since the pair in the TMap is 0x8 aligned because of FString
 	struct alignas(0x4) Name08Byte
@@ -776,7 +1118,7 @@ bool FInGenOffsets::Init_FField_EditorOnlyMetaData()
 			continue;
 		}
 
-		const int32 Offset = OffsetFinder::GetValidPointerOffset<false>(GuidChild1.GetAddress(), GuidChild2.GetAddress(), StartingOffset, 0x40);
+		const int32 Offset = OffsetFinder::GetValidPointerOffset<false>(GuidChild1.GetAddress(), GuidChild2.GetAddress(), StartingOffset, Range.LastStart(sizeof(void*)));
 		StartingOffset     = Offset + sizeof(void*);
 
 		if (Offset == OffsetFinder::OffsetNotFound)
@@ -835,6 +1177,109 @@ bool FInGenOffsets::Init_FField_EditorOnlyMetaData()
 	return false;
 }
 
+bool FInGenOffsets::Init_FField_Flags()
+{
+	/* ---- Detection tuning ---- */
+	constexpr int32 kMaxSamples        = 4096;
+	constexpr int32 kMinSamples        = 256;
+	constexpr int32 kMinPublicPercent  = 90; // generated code creates properties RF_Public, a few loaded ones may differ
+	constexpr size_t kMaxDistinct      = 64; // flag words repeat a few combinations, a counter or an id does not
+	constexpr uint32 kFirstUnusedFlag  = 0x20000000; // the bits from here up are only ever set on UObjects
+	constexpr uint32 kPublicFlag       = 0x1;
+
+	this->FField.Flags = OffsetFinder::OffsetNotFound;
+
+	// The FField part of a property ends where FProperty's own members begin; unbounded, ArrayDim would pass as a flag word.
+	int32 FieldEnd = INT32_MAX;
+	for (const int32 Member : {this->Property.ElementSize, this->Property.ArrayDim, this->Property.PropertyFlags, this->Property.Offset_Internal})
+	{
+		if (Member != OffsetFinder::OffsetNotFound)
+			FieldEnd = std::min(FieldEnd, Member);
+	}
+
+	if (FieldEnd == INT32_MAX)
+		return false;
+
+	const FScanRange Range = GetScanRange(EScanClass::FField);
+	const int32 ScanEnd    = std::min(Range.Max, FieldEnd);
+
+	if (ScanEnd <= Range.Min)
+		return false;
+
+	struct FCandidate
+	{
+		int32 Offset         = 0;
+		int32 PublicCount    = 0;
+		bool bHasUnusedFlag  = false;
+		std::unordered_map<uint32, int32> Counts;
+	};
+
+	std::vector<FCandidate> Candidates;
+	for (int32 Offset = Range.AlignedMin(sizeof(uint32)); Offset + static_cast<int32>(sizeof(uint32)) <= ScanEnd; Offset += sizeof(uint32))
+	{
+		if (IsFreeFFieldSlot(Offset, sizeof(uint32)))
+			Candidates.push_back({.Offset = Offset});
+	}
+
+	if (Candidates.empty())
+		return false;
+
+	std::vector<uint8> FieldBytes(ScanEnd);
+	int32 NumSamples = 0;
+
+	for (UEFField Field : AllFFieldIterator())
+	{
+		if (NumSamples >= kMaxSamples)
+			break;
+
+		if (MD7::Globals::GMemory->ReadBytes(reinterpret_cast<uintptr_t>(Field.GetAddress()), FieldBytes.data(), FieldBytes.size()) != FieldBytes.size())
+			continue;
+
+		NumSamples++;
+
+		for (FCandidate& Candidate : Candidates)
+		{
+			uint32 Value = 0;
+			std::memcpy(&Value, FieldBytes.data() + Candidate.Offset, sizeof(Value));
+
+			Candidate.PublicCount += (Value & kPublicFlag) ? 1 : 0;
+			Candidate.bHasUnusedFlag |= Value >= kFirstUnusedFlag;
+
+			if (Candidate.Counts.size() <= kMaxDistinct || Candidate.Counts.contains(Value))
+				Candidate.Counts[Value]++;
+		}
+	}
+
+	if (NumSamples < kMinSamples)
+		return false;
+
+	std::string Report;
+	const FCandidate* Found = nullptr;
+	int32 NumPassing        = 0;
+
+	for (const FCandidate& Candidate : Candidates)
+	{
+		const auto Dominant = std::max_element(Candidate.Counts.begin(), Candidate.Counts.end(), [](const auto& A, const auto& B) { return A.second < B.second; });
+
+		Report += fmt::format(" +0x{:X}: {}% public, {}{} value(s), most often 0x{:X};", Candidate.Offset, Candidate.PublicCount * 100 / NumSamples,
+		                      Candidate.Counts.size() > kMaxDistinct ? "over " : "", std::min(Candidate.Counts.size(), kMaxDistinct), Dominant->first);
+
+		if (Candidate.PublicCount * 100 >= NumSamples * kMinPublicPercent && Candidate.Counts.size() <= kMaxDistinct && !Candidate.bHasUnusedFlag)
+		{
+			Found = &Candidate;
+			NumPassing++;
+		}
+	}
+
+	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "Init_FField_Flags: {} field(s) sampled;{}\n", NumSamples, Report);
+
+	if (NumPassing != 1)
+		return false;
+
+	this->FField.Flags = Found->Offset;
+	return true;
+}
+
 bool FInGenOffsets::Init_FFieldClass_CastFlags()
 {
 	this->FFieldClass.CastFlags = OffsetFinder::OffsetNotFound;
@@ -847,7 +1292,9 @@ bool FInGenOffsets::Init_FFieldClass_CastFlags()
 	Infos.push_back({GuidChild.GetClass().GetAddress(), EClassCastFlags::Field | EClassCastFlags::Property | EClassCastFlags::NumericProperty | EClassCastFlags::IntProperty});
 	Infos.push_back({ColourChild.GetClass().GetAddress(), EClassCastFlags::Field | EClassCastFlags::Property | EClassCastFlags::NumericProperty | EClassCastFlags::ByteProperty});
 
-	this->FFieldClass.CastFlags = OffsetFinder::FindOffset(Infos, sizeof(void*), 0x30);
+	const FScanRange Range = GetScanRange(EScanClass::FFieldClass);
+
+	this->FFieldClass.CastFlags = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
 	return this->FFieldClass.CastFlags != OffsetFinder::OffsetNotFound;
 }
 
@@ -898,9 +1345,11 @@ bool FInGenOffsets::Init_FFieldClass_Name()
 		{ return std::isalnum(Char) || Char == '_'; });
 	};
 
+	const FScanRange Range = GetScanRange(EScanClass::FFieldClass);
+
 	auto FindNameOffset = [&](bool bStrict) -> int32
 	{
-		for (int32 Off = 0x00; Off <= int32(sizeof(void*) * 5); Off += 0x04)
+		for (int32 Off = Range.AlignedMin(sizeof(int32)); Off <= Range.LastStart(sizeof(int32)); Off += 0x04)
 		{
 			std::vector<std::string> Names;
 			Names.reserve(Classes.size());
@@ -955,12 +1404,16 @@ void InializeUEnumSettings(const void* EnumObj, const uint32_t UEnumNumValuesOff
 {
 	constexpr uintptr_t UE5EnumDynamicAllocationTag = 0x1;
 
+	InternalSettings::bIsNewUE5EnumNamesContainer = false;
+	InternalSettings::bIsSmallEnumValue           = false;
+	InternalSettings::bIsEnumNameOnly             = false;
+
 	{
 		// On UE5.6+ there are two arrays, one for just the FName*/UTF8Char* and one for just int64* values. Check if the array before NumValues contains just Values or TPair<Name, Value>.
 		const uintptr_t PossibleValueArrayTaggedPtr = MD7::Globals::GMemory->Read<uintptr_t>(reinterpret_cast<uintptr_t>(EnumObj) + UEnumNumValuesOffset - sizeof(void*));
 		const uintptr_t PossibleValueArrayAddr      = PossibleValueArrayTaggedPtr & ~UE5EnumDynamicAllocationTag;
 
-		if (MD7::Globals::GMemory->IsAddressReadable(PossibleValueArrayAddr) && MD7::Globals::GMemory->IsAddressReadable(PossibleValueArrayAddr + sizeof(int64)) && MD7::Globals::GMemory->IsAddressReadable(PossibleValueArrayAddr + 2 * sizeof(int64)))
+		if (MD7::Globals::GMemory->IsAddressReadable(PossibleValueArrayAddr, 3 * sizeof(int64)))
 		{
 			if (MD7::Globals::GMemory->Read<int64>(PossibleValueArrayAddr) == 0 && MD7::Globals::GMemory->Read<int64>(PossibleValueArrayAddr + sizeof(int64)) == 1 && MD7::Globals::GMemory->Read<int64>(PossibleValueArrayAddr + 2 * sizeof(int64)) == 2)
 			{
@@ -971,14 +1424,6 @@ void InializeUEnumSettings(const void* EnumObj, const uint32_t UEnumNumValuesOff
 	}
 
 	using ValueType = int64;
-	struct Name08Byte
-	{
-		uint8 Pad[0x8];
-	};
-	struct Name16Byte
-	{
-		uint8 Pad[0x10];
-	};
 
 	const uint8* ArrayAddress = static_cast<const uint8*>(EnumObj) + UEnumNumValuesOffset - sizeof(void*);
 
@@ -999,13 +1444,19 @@ void InializeUEnumSettings(const void* EnumObj, const uint32_t UEnumNumValuesOff
 		InternalSettings::bIsEnumNameOnly = true;
 	};
 
-	if (InternalSettings::bUseCasePreservingName)
+	const uintptr_t ArrayAddr = reinterpret_cast<uintptr_t>(ArrayAddress);
+
+	switch (MD7::Globals::GOffsets.FName.SizeOf)
 	{
-		InitEnumSettings(MD7::Globals::GMemory->Read<TArray<TPair<Name16Byte, ValueType>>>(reinterpret_cast<uintptr_t>(ArrayAddress)));
-	}
-	else
-	{
-		InitEnumSettings(MD7::Globals::GMemory->Read<TArray<TPair<Name08Byte, ValueType>>>(reinterpret_cast<uintptr_t>(ArrayAddress)));
+	case 0x4:
+		InitEnumSettings(MD7::Globals::GMemory->Read<TArray<TPair<FNameOfSize<0x4>, ValueType>>>(ArrayAddr));
+		break;
+	case 0xC:
+		InitEnumSettings(MD7::Globals::GMemory->Read<TArray<TPair<FNameOfSize<0xC>, ValueType>>>(ArrayAddr));
+		break;
+	default:
+		InitEnumSettings(MD7::Globals::GMemory->Read<TArray<TPair<FNameOfSize<0x8>, ValueType>>>(ArrayAddr));
+		break;
 	}
 }
 
@@ -1018,20 +1469,23 @@ bool FInGenOffsets::Init_UEnum_Names()
 	Infos.push_back({ObjectArray::FindObjectFast("ENetRole", EClassCastFlags::Enum).GetAddress(), 0x5});
 	Infos.push_back({ObjectArray::FindObjectFast("ETraceTypeQuery", EClassCastFlags::Enum).GetAddress(), 0x22});
 
-	int UEnumNumValuesOffset = OffsetFinder::FindOffset(Infos, OffsetFinder::DefaultUObjectSize, OffsetFinder::DefaultMaxOffsetScan);
+	const FScanRange Range = GetScanRange(EScanClass::UEnum);
+
+	int UEnumNumValuesOffset = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
 
 	if (UEnumNumValuesOffset == OffsetFinder::OffsetNotFound)
 	{
 		Infos[0] = {ObjectArray::FindObjectFast("EAlphaBlendOption", EClassCastFlags::Enum).GetAddress(), 0x10};
 		Infos[1] = {ObjectArray::FindObjectFast("EUpdateRateShiftBucket", EClassCastFlags::Enum).GetAddress(), 0x8};
 
-		UEnumNumValuesOffset = OffsetFinder::FindOffset(Infos, OffsetFinder::DefaultUObjectSize, OffsetFinder::DefaultMaxOffsetScan);
+		UEnumNumValuesOffset = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
 	}
 
 	if (UEnumNumValuesOffset == OffsetFinder::OffsetNotFound)
 		return false;
 
-	InializeUEnumSettings(Infos[0].first, UEnumNumValuesOffset);
+	GEnumLayoutSample = Infos[0].first;
+	InializeUEnumSettings(GEnumLayoutSample, UEnumNumValuesOffset);
 
 	this->UEnum.Names = UEnumNumValuesOffset - static_cast<int32>(sizeof(void*));
 	return true;
@@ -1045,14 +1499,16 @@ bool FInGenOffsets::Init_UEnum_UnderlayingType()
 	Infos.push_back({ObjectArray::FindObjectFast("ENetRole", EClassCastFlags::Enum).GetAddress(), UEEnum::EUnderlyingType::uint8});
 	Infos.push_back({ObjectArray::FindObjectFast("ETraceTypeQuery", EClassCastFlags::Enum).GetAddress(), UEEnum::EUnderlyingType::uint8});
 
-	int UEnumUnderlayingTypeOffset = OffsetFinder::FindOffset(Infos, OffsetFinder::DefaultUObjectSize, 0xA0);
+	const FScanRange Range = GetScanRange(EScanClass::UEnum);
+
+	int UEnumUnderlayingTypeOffset = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
 
 	if (UEnumUnderlayingTypeOffset == OffsetFinder::OffsetNotFound)
 	{
 		Infos[0] = {ObjectArray::FindObjectFast("EAlphaBlendOption", EClassCastFlags::Enum).GetAddress(), UEEnum::EUnderlyingType::uint8};
 		Infos[1] = {ObjectArray::FindObjectFast("EUpdateRateShiftBucket", EClassCastFlags::Enum).GetAddress(), UEEnum::EUnderlyingType::uint8};
 
-		UEnumUnderlayingTypeOffset = OffsetFinder::FindOffset(Infos, OffsetFinder::DefaultUObjectSize, 0xA0);
+		UEnumUnderlayingTypeOffset = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
 	}
 
 	InternalSettings::bHasUnderlayingTypeInUEnum = UEnumUnderlayingTypeOffset != OffsetFinder::OffsetNotFound;
@@ -1074,7 +1530,9 @@ bool FInGenOffsets::Init_UStruct_SuperStruct()
 	if (Infos[0].first == nullptr)
 		Infos[0].first = Infos[1].second = ObjectArray::FindObjectFast("struct").GetAddress();
 
-	this->UStruct.SuperStruct = OffsetFinder::FindOffset(Infos, OffsetFinder::DefaultUObjectSize, OffsetFinder::DefaultMaxOffsetScan);
+	const FScanRange Range = GetScanRange(EScanClass::UStruct);
+
+	this->UStruct.SuperStruct = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
 	return this->UStruct.SuperStruct != OffsetFinder::OffsetNotFound;
 }
 
@@ -1084,6 +1542,8 @@ bool FInGenOffsets::Init_UStruct_Children()
 
 	std::vector<std::pair<void*, void*>> Infos;
 
+	const FScanRange Range = GetScanRange(EScanClass::UStruct);
+
 	if (ObjectArray::FindObject("ObjectProperty Engine.Controller.TransformComponent", EClassCastFlags::ObjectProperty))
 	{
 		Infos.push_back({ObjectArray::FindObjectFast("Vector").GetAddress(), ObjectArray::FindObjectFastInOuter("X", "Vector").GetAddress()});
@@ -1091,7 +1551,7 @@ bool FInGenOffsets::Init_UStruct_Children()
 		Infos.push_back({ObjectArray::FindObjectFast("Vector2D").GetAddress(), ObjectArray::FindObjectFastInOuter("X", "Vector2D").GetAddress()});
 		Infos.push_back({ObjectArray::FindObjectFast("Guid").GetAddress(), ObjectArray::FindObjectFastInOuter("A", "Guid").GetAddress()});
 
-		this->UStruct.Children = OffsetFinder::FindOffset(Infos, 0x14, OffsetFinder::DefaultMaxOffsetScan);
+		this->UStruct.Children = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
 		return this->UStruct.Children != OffsetFinder::OffsetNotFound;
 	}
 
@@ -1100,8 +1560,48 @@ bool FInGenOffsets::Init_UStruct_Children()
 
 	InternalSettings::bUseFProperty = true;
 
-	this->UStruct.Children = OffsetFinder::FindOffset(Infos, OffsetFinder::DefaultUObjectSize, OffsetFinder::DefaultMaxOffsetScan);
-	return this->UStruct.Children != OffsetFinder::OffsetNotFound;
+	this->UStruct.Children = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
+	if (this->UStruct.Children != OffsetFinder::OffsetNotFound)
+		return true;
+
+	// The functions above are only Children when they head their class's function list, which depends on
+	// link order (some games link alphabetically). Fall back to the first offset at which every sample class
+	// points to a UFunction it owns.
+	auto IsOwnedFunction = [](const void* Owner, uintptr_t Value) -> bool
+	{
+		if (!MD7::Globals::GMemory->IsAddressReadable(Value))
+			return false;
+
+		const UEObject Child(reinterpret_cast<void*>(Value));
+		const int32 Index = Child.GetIndex();
+
+		if (Index < 0 || Index >= ObjectArray::Num() || ObjectArray::GetByIndex(Index).GetAddress() != Child.GetAddress())
+			return false;
+
+		return Child.GetOuter().GetAddress() == Owner && Child.IsA(EClassCastFlags::Function);
+	};
+
+	for (int32 Offset = Range.AlignedMin(sizeof(void*)); Offset <= Range.LastStart(sizeof(void*)); Offset += sizeof(void*))
+	{
+		bool bAllOwnFunction = true;
+
+		for (const std::pair<void*, void*>& Info : Infos)
+		{
+			if (!Info.first || !IsOwnedFunction(Info.first, MD7::Globals::GMemory->Read<uintptr_t>(reinterpret_cast<uintptr_t>(Info.first) + Offset)))
+			{
+				bAllOwnFunction = false;
+				break;
+			}
+		}
+
+		if (bAllOwnFunction)
+		{
+			this->UStruct.Children = Offset;
+			return true;
+		}
+	}
+
+	return false;
 }
 
 bool FInGenOffsets::Init_UStruct_ChildProperties()
@@ -1123,20 +1623,13 @@ bool FInGenOffsets::Init_UStruct_ChildProperties()
 	};
 
 	/*
-	 * UStruct inherits from UField, so ChildProperties cannot precede either base's fields. That
-	 * matters beyond tidiness: an encrypted field spans several words, and a ciphertext word reads
-	 * as a plausible pointer often enough to win the scan on some runs and not others.
+	 * The range starts after the UObject/UField fields. That matters beyond tidiness: an encrypted
+	 * field spans several words, and a ciphertext word reads as a plausible pointer often enough to
+	 * win the scan on some runs and not others.
 	 */
-	const auto HighestBaseOffset = std::max({this->UObject.Index, this->UObject.Name, this->UObject.Flags, this->UObject.Outer, this->UObject.Class, this->UField.Next});
-	if (HighestBaseOffset == OffsetFinder::OffsetNotFound)
-	{
-		MD7::Globals::GLogger.FmtWrite(ELogLevel::Error, "Init_UStruct_ChildProperties: UObject/UField offsets are not set.\n");
-		return false;
-	}
+	const FScanRange Range = GetScanRange(EScanClass::UStruct);
 
-	const int32 MinOffset = Utils::Memory::AlignUp(HighestBaseOffset + 0x4, PtrSize);
-
-	for (int32 Off = MinOffset; Off <= 0x80; Off += PtrSize)
+	for (int32 Off = Range.AlignedMin(PtrSize); Off <= Range.LastStart(PtrSize); Off += PtrSize)
 	{
 		const uintptr_t ValA = MD7::Globals::GMemory->Read<uintptr_t>(reinterpret_cast<uintptr_t>(ObjA) + Off);
 		const uintptr_t ValB = MD7::Globals::GMemory->Read<uintptr_t>(reinterpret_cast<uintptr_t>(ObjB) + Off);
@@ -1172,10 +1665,13 @@ bool FInGenOffsets::Init_UStruct_Size()
 
 	std::vector<std::pair<void*, int32_t>> Infos;
 
-	Infos.push_back({ObjectArray::FindObjectFast("Color").GetAddress(), 0x04});
-	Infos.push_back({ObjectArray::FindObjectFast("Guid").GetAddress(), 0x10});
+	// Typed lookups: a function can share a struct's name and comes first in some games.
+	Infos.push_back({ObjectArray::FindObjectFast("Color", EClassCastFlags::ScriptStruct).GetAddress(), 0x04});
+	Infos.push_back({ObjectArray::FindObjectFast("Guid", EClassCastFlags::ScriptStruct).GetAddress(), 0x10});
 
-	this->UStruct.Size = OffsetFinder::FindOffset(Infos, OffsetFinder::DefaultUObjectSize, OffsetFinder::DefaultMaxOffsetScan);
+	const FScanRange Range = GetScanRange(EScanClass::UStruct);
+
+	this->UStruct.Size = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
 	return this->UStruct.Size != OffsetFinder::OffsetNotFound;
 }
 
@@ -1183,28 +1679,22 @@ bool FInGenOffsets::Init_UStruct_MinAlignment()
 {
 	this->UStruct.MinAlignment = OffsetFinder::OffsetNotFound;
 
-	// UStruct.Size is already resolved (Init_UStruct_Size runs first), so bound the search to
-	// UStruct's own byte range - UField's end to UStruct's end - instead of a wide blind range.
-	// Doesn't assume any fixed field ordering, so it holds even if a game reorders fields.
-	UEStruct Struct = ObjectArray::FindStructFast("Struct");
-	if (!Struct)
-		Struct = ObjectArray::FindStructFast("struct");
-
-	if (!Struct || !Struct.GetSuper())
-		return false;
-
-	const int32 UStructStart = Struct.GetSuper().GetStructSize();
-	const int32 UStructEnd   = Struct.GetStructSize();
+	// Runs after UStruct.Size, so the range is UStruct's own reflected bytes; no field order is assumed.
+	const FScanRange Range = GetScanRange(EScanClass::UStruct);
 
 	std::vector<std::pair<void*, int16_t>> Infos;
-	Infos.push_back({ObjectArray::FindObjectFast("Transform").GetAddress(), 0x10});
-	Infos.push_back({ObjectArray::FindObjectFast("Quat").GetAddress(), 0x10});
-	Infos.push_back({ObjectArray::FindObjectFast("InterpCurveLinearColor").GetAddress(), sizeof(void*)});
-	Infos.push_back({ObjectArray::FindObjectFast("InterpCurveQuat").GetAddress(), sizeof(void*)});
-	Infos.push_back({ObjectArray::FindObjectFast("Matrix").GetAddress(), 0x10});
+	Infos.push_back({ObjectArray::FindObjectFast("Transform", EClassCastFlags::ScriptStruct).GetAddress(), 0x10});
+	Infos.push_back({ObjectArray::FindObjectFast("Quat", EClassCastFlags::ScriptStruct).GetAddress(), 0x10});
+	Infos.push_back({ObjectArray::FindObjectFast("InterpCurveLinearColor", EClassCastFlags::ScriptStruct).GetAddress(), sizeof(void*)});
+	Infos.push_back({ObjectArray::FindObjectFast("InterpCurveQuat", EClassCastFlags::ScriptStruct).GetAddress(), sizeof(void*)});
+	Infos.push_back({ObjectArray::FindObjectFast("Matrix", EClassCastFlags::ScriptStruct).GetAddress(), 0x10});
 
 	int32 Score = 0, TotalConsidered = 0;
-	this->UStruct.MinAlignment = OffsetFinder::FindOffsetByScore(Infos, UStructStart, UStructEnd, &Score, &TotalConsidered, {this->UStruct.Size});
+	this->UStruct.MinAlignment = OffsetFinder::FindOffsetByScore(Infos, Range.Min, Range.Max, &Score, &TotalConsidered, {this->UStruct.Size});
+
+	// An int16 MinAlignment can sit at a 2-aligned offset (e.g. after another int16), which the 4-byte step skips.
+	if (this->UStruct.MinAlignment == OffsetFinder::OffsetNotFound)
+		this->UStruct.MinAlignment = OffsetFinder::FindOffsetByScore<sizeof(int16_t)>(Infos, Range.Min, Range.Max, &Score, &TotalConsidered, {this->UStruct.Size});
 
 	if (this->UStruct.MinAlignment != OffsetFinder::OffsetNotFound && Score < TotalConsidered)
 		MD7::Globals::GLogger.FmtWrite(ELogLevel::Warning, "Init_UStruct_MinAlignment: Only {}/{} reference entries agreed at 0x{:X}\n", Score, TotalConsidered, this->UStruct.MinAlignment);
@@ -1221,11 +1711,10 @@ bool FInGenOffsets::Init_UStruct_StructBaseChain()
 	if (!Struct)
 		Struct = ObjectArray::FindStructFast("struct");
 
-	if (!Struct || !Struct.GetSuper())
+	if (!Struct)
 		return false;
 
-	const int32 UStructStart = Struct.GetSuper().GetStructSize();
-	const int32 UStructEnd   = Struct.GetStructSize();
+	const FScanRange Range = GetScanRange(EScanClass::UStruct);
 
 	auto CountSuperClasses = [](const UEStruct InStruct) -> int32
 	{
@@ -1253,7 +1742,7 @@ bool FInGenOffsets::Init_UStruct_StructBaseChain()
 	constexpr auto FStructBaseChainSize = Utils::Memory::AlignUp(sizeof(void*) + sizeof(int32_t), alignof(void*));
 
 	// FStructBaseChain::NumStructBasesInChainMinusOne is at offset sizeof(void*), after StructBaseChainArray
-	const int32 CountOffset = OffsetFinder::FindOffset<sizeof(void*)>(Infos, UStructStart, UStructEnd - FStructBaseChainSize);
+	const int32 CountOffset = OffsetFinder::FindOffset<sizeof(void*)>(Infos, Range.Min, Range.Max - FStructBaseChainSize);
 	if (CountOffset == OffsetFinder::OffsetNotFound)
 		return false;
 
@@ -1277,14 +1766,16 @@ bool FInGenOffsets::Init_UFunction_FunctionFlags()
 	if (Infos[2].first == nullptr)
 		Infos[2].first = ObjectArray::FindObjectFast("FOV", EClassCastFlags::Function).GetAddress();
 
-	int32 Ret = OffsetFinder::FindOffset(Infos, OffsetFinder::DefaultUObjectSize, OffsetFinder::DefaultMaxOffsetScan);
+	const FScanRange Range = GetScanRange(EScanClass::UFunction);
+
+	int32 Ret = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
 
 	if (Ret == OffsetFinder::OffsetNotFound)
 	{
 		for (auto& [_, Flags] : Infos)
 			Flags |= EFunctionFlags::RequiredAPI;
 
-		Ret = OffsetFinder::FindOffset(Infos, OffsetFinder::DefaultUObjectSize, OffsetFinder::DefaultMaxOffsetScan);
+		Ret = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
 	}
 
 	this->UFunction.FunctionFlags = Ret;
@@ -1305,7 +1796,9 @@ bool FInGenOffsets::Init_UFunction_NumParams()
 	if (Infos[2].first == nullptr)
 		Infos[2] = {ObjectArray::FindObjectFast("FOV", EClassCastFlags::Function).GetAddress(), 1};
 
-	this->UFunction.NumParams = OffsetFinder::FindOffset<1>(Infos, OffsetFinder::DefaultUObjectSize, OffsetFinder::DefaultMaxOffsetScan);
+	const FScanRange Range = GetScanRange(EScanClass::UFunction);
+
+	this->UFunction.NumParams = OffsetFinder::FindOffset<1>(Infos, Range.Min, Range.Max);
 
 	return this->UFunction.NumParams != OffsetFinder::OffsetNotFound;
 }
@@ -1324,7 +1817,9 @@ bool FInGenOffsets::Init_UFunction_ParamSize()
 	if (Infos[2].first == nullptr)
 		Infos[2] = {ObjectArray::FindObjectFast("FOV", EClassCastFlags::Function).GetAddress(), 4};
 
-	this->UFunction.ParamSize = OffsetFinder::FindOffset<2>(Infos, OffsetFinder::DefaultUObjectSize, OffsetFinder::DefaultMaxOffsetScan);
+	const FScanRange Range = GetScanRange(EScanClass::UFunction);
+
+	this->UFunction.ParamSize = OffsetFinder::FindOffset<2>(Infos, Range.Min, Range.Max);
 
 	return this->UFunction.ParamSize != OffsetFinder::OffsetNotFound;
 }
@@ -1343,17 +1838,10 @@ bool FInGenOffsets::Init_UFunction_ExecFunction()
 	if (SwitchLevel_Or_FOV == 0)
 		SwitchLevel_Or_FOV = reinterpret_cast<uintptr_t>(ObjectArray::FindObjectFast("FOV", EClassCastFlags::Function).GetAddress());
 
-	UEStruct Struct = ObjectArray::FindStructFast("Struct");
-	if (!Struct)
-		Struct = ObjectArray::FindStructFast("struct");
-
-	if (!Struct)
-		return false;
-
-	const int32 UFunctionStart = Struct.GetStructSize();
+	const FScanRange Range = GetScanRange(EScanClass::UFunction);
 
 	const ModuleInfo ModInfo = MD7::Globals::GMemory->GetUnrealModule();
-	for (int i = UFunctionStart; i < 0x140; i += sizeof(void*))
+	for (int i = Range.AlignedMin(sizeof(void*)); i <= Range.LastStart(sizeof(void*)); i += sizeof(void*))
 	{
 		uintptr_t A = MD7::Globals::GMemory->Read<uintptr_t>(WasInputKeyJustPressed + i);
 		uintptr_t B = MD7::Globals::GMemory->Read<uintptr_t>(ToggleSpeaking + i);
@@ -1373,14 +1861,36 @@ bool FInGenOffsets::Init_UClass_CastFlags()
 {
 	this->UClass.CastFlags = OffsetFinder::OffsetNotFound;
 
+	// One combined pass instead of two FindObjectFast calls, each a full object-array scan.
+	void* ActorAddress = nullptr;
+	void* ClassAddress = nullptr;
+
+	const int MaxNumObjectsConsidered = ObjectArray::Num();
+	int NumObjectsConsidered          = 0;
+
+	for (UEObject Obj : ObjectArray())
+	{
+		if (NumObjectsConsidered++ >= MaxNumObjectsConsidered)
+			break;
+
+		const std::string Name = Obj.GetName();
+
+		if (!ActorAddress && Name == "Actor")
+			ActorAddress = Obj.GetAddress();
+		else if (!ClassAddress && Name == "Class")
+			ClassAddress = Obj.GetAddress();
+
+		if (ActorAddress && ClassAddress)
+			break;
+	}
+
 	std::vector<std::pair<void*, EClassCastFlags>> Infos;
+	Infos.push_back({ActorAddress, EClassCastFlags::Actor});
+	Infos.push_back({ClassAddress, EClassCastFlags::Field | EClassCastFlags::Struct | EClassCastFlags::Class});
 
-	Infos.push_back({ObjectArray::FindObjectFast("Actor").GetAddress(), EClassCastFlags::Actor});
-	Infos.push_back({ObjectArray::FindObjectFast("Class").GetAddress(), EClassCastFlags::Field | EClassCastFlags::Struct | EClassCastFlags::Class});
+	const FScanRange Range = GetScanRange(EScanClass::UClass);
 
-	constexpr int32 kCastFlagsMaxOffset = 0x280;
-
-	this->UClass.CastFlags = OffsetFinder::FindOffset(Infos, OffsetFinder::DefaultUObjectSize, kCastFlagsMaxOffset);
+	this->UClass.CastFlags = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
 	return this->UClass.CastFlags != OffsetFinder::OffsetNotFound;
 }
 
@@ -1393,11 +1903,9 @@ bool FInGenOffsets::Init_UClass_ClassDefaultObject()
 	Infos.push_back({ObjectArray::FindClassFast("Object").GetAddress(), ObjectArray::FindObjectFast("Default__Object").GetAddress()});
 	Infos.push_back({ObjectArray::FindClassFast("Field").GetAddress(), ObjectArray::FindObjectFast("Default__Field").GetAddress()});
 
-	int MaxOffset = ObjectArray::FindClassFast("Class").GetStructSize();
-	if (MaxOffset <= 0x100)
-		MaxOffset = 0x400;
+	const FScanRange Range = GetScanRange(EScanClass::UClass);
 
-	this->UClass.ClassDefaultObject = OffsetFinder::FindOffset(Infos, sizeof(void*) * 5, MaxOffset);
+	this->UClass.ClassDefaultObject = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
 	return this->UClass.ClassDefaultObject != OffsetFinder::OffsetNotFound;
 }
 
@@ -1434,11 +1942,9 @@ bool FInGenOffsets::Init_UClass_InitImplementedInterfaces()
 			SampledClasses.push_back(static_cast<const uint8*>(Obj.GetAddress()));
 	}
 
-	int MaxOffset = ObjectArray::FindClassFast("Class").GetStructSize();
-	if (MaxOffset <= 0x100)
-		MaxOffset = 0x400;
+	const FScanRange Range = GetScanRange(EScanClass::UClass);
 
-	for (int32 Offset = this->UClass.ClassDefaultObject + sizeof(void*); Offset < MaxOffset; Offset += sizeof(void*))
+	for (int32 Offset = std::max(this->UClass.ClassDefaultObject + static_cast<int32>(sizeof(void*)), Range.AlignedMin(sizeof(void*))); Offset < Range.Max; Offset += sizeof(void*))
 	{
 		int32 NumWithInterfaces = 0;
 		bool bFoundGarbage      = false;
@@ -1497,7 +2003,9 @@ bool FInGenOffsets::Init_Property_ElementSize()
 	Infos.push_back({Guid.FindMember("C").GetAddress(), 0x04});
 	Infos.push_back({Guid.FindMember("D").GetAddress(), 0x04});
 
-	this->Property.ElementSize = OffsetFinder::FindOffset(Infos, OffsetFinder::DefaultUObjectSize, OffsetFinder::DefaultMaxOffsetScan, MD7::Globals::GDecryptCallbacks.Property.ElementSize);
+	const FScanRange Range = GetScanRange(EScanClass::Property);
+
+	this->Property.ElementSize = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max, MD7::Globals::GDecryptCallbacks.Property.ElementSize);
 	return this->Property.ElementSize != OffsetFinder::OffsetNotFound;
 }
 
@@ -1519,18 +2027,185 @@ bool FInGenOffsets::Init_Property_ArrayDim()
 		return false;
 	}
 
-	const int32_t FFieldMax = std::max({FField.Vft,
-	                                    FField.Class,
-	                                    FField.Owner,
-	                                    FField.Next,
-	                                    FField.Name,
-	                                    FField.EditorOnlyMetadata});
+	// The range starts where the base's members end: starting inside a pointer can read its constant upper half as a 1.
+	const FScanRange Range = GetScanRange(EScanClass::Property);
 
-	const int32_t MinOffset = InternalSettings::bUseFProperty ? FFieldMax + 4 : this->UField.Next + sizeof(void*);
-	const int32_t MaxOffset = this->Property.ElementSize + 0x10;
+	// ArrayDim usually sits next to ElementSize; that match only breaks ties, it is validated like any other.
+	const int32 NearElementSizeEnd = std::min(this->Property.ElementSize + 0x10, Range.Max);
+	const int32 NearMatch          = OffsetFinder::FindOffset(Infos, Range.Min, NearElementSizeEnd, MD7::Globals::GDecryptCallbacks.Property.ArrayDim);
 
-	this->Property.ArrayDim = OffsetFinder::FindOffset(Infos, MinOffset, MaxOffset, MD7::Globals::GDecryptCallbacks.Property.ArrayDim);
-	return this->Property.ArrayDim != OffsetFinder::OffsetNotFound;
+	// The reference properties alone are weak evidence: 1 is a common value, and the upper half of
+	// a pointer into an image mapped between 4 and 8 GB. Every offset they agree on is tested against
+	// what holds for ArrayDim alone: at least 1 and small for every property, nearly always exactly 1,
+	// and ArrayDim * ElementSize within the owning struct.
+	constexpr size_t kMaxSamples      = 0x4000;
+	constexpr size_t kMinSamples      = 0x100;
+	constexpr int32 kMaxPlausibleDim  = 0x10000;
+	constexpr int32 kMinOnesPercent   = 90;
+	constexpr int32 kMaxBadPerMille   = 10;
+
+	// Without enough properties to judge, the neighborhood match is all there is.
+	const auto Unvalidated = [this, NearMatch](const std::string& Why) -> bool
+	{
+		if (NearMatch == OffsetFinder::OffsetNotFound)
+		{
+			MD7::Globals::GLogger.FmtWrite(ELogLevel::Error, "Init_Property_ArrayDim: {}, and no offset next to ElementSize matched.\n", Why);
+			return false;
+		}
+
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Warning, "Init_Property_ArrayDim: {}; using +0x{:X} next to ElementSize without validation.\n", Why, NearMatch);
+		this->Property.ArrayDim = NearMatch;
+		return true;
+	};
+
+	const auto ReadInt = [](const void* Base, int32 Offset, const FDecryptFn<int32>& Decrypt) -> int32
+	{
+		const uintptr_t Addr = reinterpret_cast<uintptr_t>(Base) + Offset;
+		const int32 Raw      = MD7::Globals::GMemory->Read<int32>(Addr);
+		return Decrypt ? Decrypt({.Address = Addr, .RawValue = Raw}) : Raw;
+	};
+
+	const FDecryptFn<int32>& DecryptArrayDim    = MD7::Globals::GDecryptCallbacks.Property.ArrayDim;
+	const FDecryptFn<int32>& DecryptElementSize = MD7::Globals::GDecryptCallbacks.Property.ElementSize;
+
+	// The property walk below reads every one of these; which chain it follows depends on the property system.
+	const bool bHasChain           = InternalSettings::bUseFProperty ? (UStruct.ChildProperties != OffsetFinder::OffsetNotFound && FField.Next != OffsetFinder::OffsetNotFound)
+	                                                                 : (UStruct.Children != OffsetFinder::OffsetNotFound && UField.Next != OffsetFinder::OffsetNotFound);
+	const bool bHasRequiredOffsets = bHasChain && UObject.Class != OffsetFinder::OffsetNotFound && UClass.CastFlags != OffsetFinder::OffsetNotFound &&
+	                                 UStruct.Size != OffsetFinder::OffsetNotFound && Property.ElementSize != OffsetFinder::OffsetNotFound;
+	if (!bHasRequiredOffsets)
+		return Unvalidated("One or more offsets needed to walk properties are not set");
+
+	if (std::any_of(Infos.begin(), Infos.end(), [](const std::pair<void*, int32_t>& Info) { return Info.first == nullptr; }))
+		return Unvalidated("A reference property is missing");
+
+	std::vector<int32> Candidates;
+	for (int32 Offset = Range.AlignedMin(sizeof(int32)); Offset <= Range.LastStart(sizeof(int32)); Offset += 4)
+	{
+		if (Offset == this->Property.ElementSize)
+			continue;
+
+		const bool bAllMatch = std::all_of(Infos.begin(), Infos.end(), [&](const std::pair<void*, int32_t>& Info)
+		                                   { return ReadInt(Info.first, Offset, DecryptArrayDim) == Info.second; });
+		if (bAllMatch)
+			Candidates.push_back(Offset);
+	}
+
+	struct FSample
+	{
+		const void* Property = nullptr;
+		int32 OwnerSize      = 0;
+	};
+
+	// The chains are walked directly: UEStruct::GetProperties() needs ArrayDim itself.
+	std::vector<FSample> Samples;
+	for (const UEObject Obj : ObjectArray())
+	{
+		if (Samples.size() >= kMaxSamples)
+			break;
+
+		if (!Obj.IsA(EClassCastFlags::Struct))
+			continue;
+
+		const UEStruct Struct = Obj.Cast<UEStruct>();
+		const int32 OwnerSize = Struct.GetStructSize();
+		if (OwnerSize <= 0)
+			continue;
+
+		std::unordered_set<uintptr_t> Visited;
+		const auto TryAdd = [&](const void* Field) -> bool
+		{
+			const uintptr_t FieldAddr = reinterpret_cast<uintptr_t>(Field);
+			return Samples.size() < kMaxSamples && MD7::Globals::GMemory->IsAddressReadable(FieldAddr, Range.Max) && Visited.insert(FieldAddr).second;
+		};
+
+		if (InternalSettings::bUseFProperty)
+		{
+			for (UEFField Field = Struct.GetChildProperties(); TryAdd(Field.GetAddress()); Field = Field.GetNext())
+				Samples.push_back({Field.GetAddress(), OwnerSize});
+		}
+		else
+		{
+			// Children also holds functions; only the properties are sampled.
+			for (UEField Field = Struct.GetChild(); TryAdd(Field.GetAddress()); Field = Field.GetNext())
+			{
+				if (Field.IsA(EClassCastFlags::Property))
+					Samples.push_back({Field.GetAddress(), OwnerSize});
+			}
+		}
+	}
+
+	if (Samples.size() < kMinSamples)
+		return Unvalidated(fmt::format("Only {} properties to sample, need {}", Samples.size(), kMinSamples));
+
+	struct FResult
+	{
+		int32 Offset = OffsetFinder::OffsetNotFound;
+		size_t Bad   = 0;
+		size_t Ones  = 0;
+		size_t Above = 0;
+	};
+
+	std::vector<FResult> Passed;
+	for (const int32 Candidate : Candidates)
+	{
+		FResult Result{.Offset = Candidate};
+		for (const FSample& Sample : Samples)
+		{
+			const int32 Dim         = ReadInt(Sample.Property, Candidate, DecryptArrayDim);
+			const int32 ElementSize = ReadInt(Sample.Property, this->Property.ElementSize, DecryptElementSize);
+
+			if (Dim < 1 || Dim > kMaxPlausibleDim || (ElementSize > 0 && static_cast<int64_t>(Dim) * ElementSize > Sample.OwnerSize))
+				Result.Bad++;
+			else if (Dim == 1)
+				Result.Ones++;
+			else
+				Result.Above++;
+		}
+
+		const bool bPasses = Result.Bad * 1000 <= Samples.size() * kMaxBadPerMille && Result.Ones * 100 >= Samples.size() * kMinOnesPercent;
+
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Debug, "Init_Property_ArrayDim: +0x{:X}: {} of {} are 1, {} above 1, {} implausible{}.\n", Candidate, Result.Ones, Samples.size(), Result.Above, Result.Bad,
+		                               bPasses ? "" : " - rejected");
+		if (bPasses)
+			Passed.push_back(Result);
+	}
+
+	// Ties are broken in order of evidence: fewest implausible values, then real static arrays (a field
+	// that is 1 for every property is not told apart from ArrayDim otherwise), then the neighborhood match.
+	std::vector<FResult> Best;
+	if (!Passed.empty())
+	{
+		const size_t FewestBad = std::min_element(Passed.begin(), Passed.end(), [](const FResult& A, const FResult& B) { return A.Bad < B.Bad; })->Bad;
+		for (const FResult& Result : Passed)
+		{
+			if (Result.Bad == FewestBad)
+				Best.push_back(Result);
+		}
+	}
+
+	if (Best.size() > 1 && std::any_of(Best.begin(), Best.end(), [](const FResult& Result) { return Result.Above > 0; }))
+		std::erase_if(Best, [](const FResult& Result) { return Result.Above == 0; });
+
+	if (Best.size() > 1 && std::any_of(Best.begin(), Best.end(), [NearMatch](const FResult& Result) { return Result.Offset == NearMatch; }))
+		std::erase_if(Best, [NearMatch](const FResult& Result) { return Result.Offset != NearMatch; });
+
+	if (NearMatch != OffsetFinder::OffsetNotFound && std::none_of(Passed.begin(), Passed.end(), [NearMatch](const FResult& Result) { return Result.Offset == NearMatch; }))
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Warning, "Init_Property_ArrayDim: +0x{:X} next to ElementSize matched the reference properties but failed validation.\n", NearMatch);
+
+	if (Best.size() != 1)
+	{
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Error, "Init_Property_ArrayDim: {} of {} candidate offset(s) passed, {} left after tie-breaking; not choosing.\n", Passed.size(), Candidates.size(), Best.size());
+		return false;
+	}
+
+	const FResult& Chosen = Best[0];
+	const ELogLevel Level = Chosen.Offset == NearMatch ? ELogLevel::Debug : ELogLevel::Info;
+	MD7::Globals::GLogger.FmtWrite(Level, "Init_Property_ArrayDim: ArrayDim at +0x{:X} (ElementSize +0x{:X}): {} of {} sampled properties are 1, {} above 1, {} implausible; {} of {} candidate(s) passed.\n", Chosen.Offset,
+	                               this->Property.ElementSize, Chosen.Ones, Samples.size(), Chosen.Above, Chosen.Bad, Passed.size(), Candidates.size());
+
+	this->Property.ArrayDim = Chosen.Offset;
+	return true;
 }
 
 bool FInGenOffsets::Init_Property_PropertyFlags()
@@ -1565,12 +2240,14 @@ bool FInGenOffsets::Init_Property_PropertyFlags()
 	if (Infos[0].first == nullptr || Infos[1].first == nullptr)
 		return false;
 
+	const FScanRange Range = GetScanRange(EScanClass::Property);
+
 	for (const EPropertyFlags Variant : FlagVariants)
 	{
 		Infos[0].second = GuidFlags | Variant;
 		Infos[1].second = ColorFlags | Variant;
 
-		const int FlagsOffset = OffsetFinder::FindOffset(Infos, OffsetFinder::DefaultUObjectSize, OffsetFinder::DefaultMaxOffsetScan, MD7::Globals::GDecryptCallbacks.Property.PropertyFlags);
+		const int FlagsOffset = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max, MD7::Globals::GDecryptCallbacks.Property.PropertyFlags);
 
 		if (FlagsOffset != OffsetFinder::OffsetNotFound)
 		{
@@ -1599,7 +2276,9 @@ bool FInGenOffsets::Init_Property_OffsetInternal()
 	if (Infos[2].first == nullptr) [[unlikely]]
 		Infos[2].first = Color.FindMember("r").GetAddress();
 
-	this->Property.Offset_Internal = OffsetFinder::FindOffset(Infos, OffsetFinder::DefaultUObjectSize, OffsetFinder::DefaultMaxOffsetScan, MD7::Globals::GDecryptCallbacks.Property.Offset_Internal);
+	const FScanRange Range = GetScanRange(EScanClass::Property);
+
+	this->Property.Offset_Internal = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max, MD7::Globals::GDecryptCallbacks.Property.Offset_Internal);
 	return this->Property.Offset_Internal != OffsetFinder::OffsetNotFound;
 }
 
@@ -1613,8 +2292,8 @@ bool FInGenOffsets::Init_BoolProperty_Base()
 		return false;
 	}
 
-	// Any bool property will do.
-	constexpr size_t kMaxSamples = 0x10;
+	// Enough that bitfield bools are among them: native bools alone all share FieldMask 0xFF.
+	constexpr size_t kMaxSamples = 0x100;
 
 	std::vector<const uint8*> Samples;
 	for (const UEObject Obj : ObjectArray())
@@ -1642,20 +2321,21 @@ bool FInGenOffsets::Init_BoolProperty_Base()
 		return false;
 	}
 
-	// FBoolProperty appends FieldSize, ByteOffset, ByteMask and FieldMask.
+	// FBoolProperty appends FieldSize, ByteOffset, ByteMask and FieldMask; Order holds where each one sits.
+	using FFieldOrder = std::array<uint8, 4>;
+	constexpr FFieldOrder DeclaredOrder = {0, 1, 2, 3};
+
 	/*
 	 * bStrict additionally demands the relationship SetBoolSize() produces: a bitfield reports the
 	 * same mask twice, and a native bool reports ByteMask 1 with FieldMask 255. Checking it is
-	 * what distinguishes the real quad from four bytes that merely look plausible, and it only
-	 * holds if the fields are in the declared order - so a reordered build falls through to the
-	 * loose pass rather than being handed a wrong offset.
+	 * what distinguishes the real quad from four bytes that merely look plausible.
 	 */
-	const auto bLooksLikeBoolQuad = [](const uint8* At, bool bStrict) -> bool
+	const auto bLooksLikeBoolQuad = [](const uint8* At, const FFieldOrder& Order, bool bStrict) -> bool
 	{
-		const uint8 FieldSize  = At[0];
-		const uint8 ByteOffset = At[1];
-		const uint8 ByteMask   = At[2];
-		const uint8 FieldMask  = At[3];
+		const uint8 FieldSize  = At[Order[0]];
+		const uint8 ByteOffset = At[Order[1]];
+		const uint8 ByteMask   = At[Order[2]];
+		const uint8 FieldMask  = At[Order[3]];
 
 		if (FieldSize != 1 && FieldSize != 2 && FieldSize != 4 && FieldSize != 8)
 			return false;
@@ -1675,42 +2355,88 @@ bool FInGenOffsets::Init_BoolProperty_Base()
 		return ByteMask == FieldMask || (ByteMask == 0x1 && FieldMask == 0xFF);
 	};
 
-	const auto Scan = [&](bool bStrict) -> int32
+	const auto bMatchesAllSamples = [&](int32 Offset, const FFieldOrder& Order, bool bStrict) -> bool
 	{
-		for (int32 Offset = this->Property.Offset_Internal + static_cast<int32>(sizeof(int32)); Offset <= OffsetFinder::DefaultMaxOffsetScan; Offset++)
+		// Masks that vary between samples: a run of identical quads is as easily padding or a
+		// repeated constant as it is the real field.
+		std::unordered_set<uint8> SeenFieldMasks;
+
+		for (const uint8* Sample : Samples)
 		{
-			// Masks that vary between samples: a run of identical quads is as easily padding or a
-			// repeated constant as it is the real field.
-			std::unordered_set<uint8> SeenFieldMasks;
-			bool bAllMatch = true;
+			uint8 Quad[4] = {};
+			if (!MD7::Globals::GMemory->ReadBytes(reinterpret_cast<uintptr_t>(Sample) + Offset, Quad, sizeof(Quad)) || !bLooksLikeBoolQuad(Quad, Order, bStrict))
+				return false;
 
-			for (const uint8* Sample : Samples)
+			SeenFieldMasks.insert(Quad[Order[3]]);
+		}
+
+		return SeenFieldMasks.size() >= 2;
+	};
+
+	std::vector<FFieldOrder> AllOrders;
+	for (FFieldOrder Order = DeclaredOrder;;)
+	{
+		AllOrders.push_back(Order);
+		if (!std::next_permutation(Order.begin(), Order.end()))
+			break;
+	}
+
+	const FScanRange Range = GetScanRange(EScanClass::PropertySubclass);
+
+	// A reordered layout is accepted only where exactly one field order fits; several would be a guess.
+	const auto Scan = [&](bool bStrict, bool bAllowReordered, FFieldOrder& OutOrder) -> int32
+	{
+		for (int32 Offset = Range.Min; Offset <= Range.LastStart(sizeof(int32)); Offset++)
+		{
+			std::vector<FFieldOrder> Matches;
+			for (const FFieldOrder& Order : AllOrders)
 			{
-				uint8 Quad[4] = {};
-				if (!MD7::Globals::GMemory->ReadBytes(reinterpret_cast<uintptr_t>(Sample) + Offset, Quad, sizeof(Quad)) || !bLooksLikeBoolQuad(Quad, bStrict))
-				{
-					bAllMatch = false;
-					break;
-				}
-
-				SeenFieldMasks.insert(Quad[3]);
+				if ((bAllowReordered || Order == DeclaredOrder) && bMatchesAllSamples(Offset, Order, bStrict))
+					Matches.push_back(Order);
 			}
 
-			if (bAllMatch && SeenFieldMasks.size() >= 2)
+			if (Matches.empty())
+				continue;
+
+			if (Matches.size() == 1)
+			{
+				OutOrder = Matches.front();
 				return Offset;
+			}
+
+			MD7::Globals::GLogger.FmtWrite(ELogLevel::Warning, "Init_BoolProperty_Base: {} field orders fit at 0x{:X}, the samples cannot tell them apart.\n", Matches.size(), Offset);
+			return OffsetFinder::OffsetNotFound;
 		}
 
 		return OffsetFinder::OffsetNotFound;
 	};
 
-	this->BoolProperty.Base = Scan(true);
+	FFieldOrder Order       = DeclaredOrder;
+	this->BoolProperty.Base = Scan(true, false, Order);
 	if (this->BoolProperty.Base == OffsetFinder::OffsetNotFound)
 	{
-		MD7::Globals::GLogger.FmtWrite(ELogLevel::Warning, "Init_BoolProperty_Base: No offset matched SetBoolSize()'s mask relationship - the fields may be reordered. Falling back to a looser shape check.\n");
-		this->BoolProperty.Base = Scan(false);
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "Init_BoolProperty_Base: Declared field order not found, trying reordered layouts.\n");
+		this->BoolProperty.Base = Scan(true, true, Order);
+	}
+	if (this->BoolProperty.Base == OffsetFinder::OffsetNotFound)
+	{
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Warning, "Init_BoolProperty_Base: No offset matched SetBoolSize()'s mask relationship. Falling back to a looser shape check.\n");
+		Order                   = DeclaredOrder;
+		this->BoolProperty.Base = Scan(false, false, Order);
 	}
 
-	return this->BoolProperty.Base != OffsetFinder::OffsetNotFound;
+	if (this->BoolProperty.Base == OffsetFinder::OffsetNotFound)
+		return false;
+
+	this->BoolProperty.FieldSizeIndex  = Order[0];
+	this->BoolProperty.ByteOffsetIndex = Order[1];
+	this->BoolProperty.ByteMaskIndex   = Order[2];
+	this->BoolProperty.FieldMaskIndex  = Order[3];
+
+	if (Order != DeclaredOrder)
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "Init_BoolProperty_Base: Fields are reordered: FieldSize +{}, ByteOffset +{}, ByteMask +{}, FieldMask +{}\n", Order[0], Order[1], Order[2], Order[3]);
+
+	return true;
 }
 
 bool FInGenOffsets::Init_EnumProperty_Base()
@@ -1744,8 +2470,8 @@ bool FInGenOffsets::Init_EnumProperty_Base()
 	Infos.push_back({AutoPossessAIMember, AutoPossessAI});
 
 	// EnumProperty::Enum is the 2nd member after 'NumericProperty UnderlayingType'
-	const int32 MinOffset = this->Property.Offset_Internal != OffsetFinder::OffsetNotFound ? this->Property.Offset_Internal : OffsetFinder::DefaultUObjectSize;
-	const int32 Ret       = OffsetFinder::FindOffset(Infos, MinOffset, OffsetFinder::DefaultMaxOffsetScan);
+	const FScanRange Range = GetScanRange(EScanClass::PropertySubclass);
+	const int32 Ret        = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
 	if (Ret == OffsetFinder::OffsetNotFound)
 		return true;
 
@@ -1791,8 +2517,8 @@ bool FInGenOffsets::Init_ObjectProperty_PropertyClass()
 	Infos.push_back({Controller.FindMember("Pawn").GetAddress(), ObjectArray::FindClassFast("Pawn").GetAddress()});
 	Infos.push_back({ObjectArray::FindClassFast("World").FindMember("PersistentLevel").GetAddress(), ObjectArray::FindClassFast("Level").GetAddress()});
 
-	const int32 MinOffset = this->Property.Offset_Internal != OffsetFinder::OffsetNotFound ? this->Property.Offset_Internal : OffsetFinder::DefaultUObjectSize;
-	const int32 Ret       = OffsetFinder::FindOffset(Infos, MinOffset, OffsetFinder::DefaultMaxOffsetScan);
+	const FScanRange Range = GetScanRange(EScanClass::PropertySubclass);
+	const int32 Ret        = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
 	if (Ret != OffsetFinder::OffsetNotFound)
 		this->ObjectProperty.PropertyClass = Ret;
 
@@ -1829,8 +2555,8 @@ bool FInGenOffsets::Init_ByteProperty_Enum()
 	Infos.push_back({const_cast<void*>(GameTraceChannel1), CollisionResponseEnum});
 	Infos.push_back({const_cast<void*>(GameTraceChannel2), CollisionResponseEnum});
 
-	const int32 MinOffset = this->Property.Offset_Internal != OffsetFinder::OffsetNotFound ? this->Property.Offset_Internal : OffsetFinder::DefaultUObjectSize;
-	const int32 Ret       = OffsetFinder::FindOffset(Infos, MinOffset, OffsetFinder::DefaultMaxOffsetScan);
+	const FScanRange Range = GetScanRange(EScanClass::PropertySubclass);
+	const int32 Ret        = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
 	if (Ret != OffsetFinder::OffsetNotFound)
 		this->ByteProperty.Enum = Ret;
 
@@ -1870,8 +2596,8 @@ bool FInGenOffsets::Init_StructProperty_Struct()
 	Infos.push_back({const_cast<void*>(V1), VectorClass});
 	Infos.push_back({const_cast<void*>(V2), VectorClass});
 
-	const int32 MinOffset = this->Property.Offset_Internal != OffsetFinder::OffsetNotFound ? this->Property.Offset_Internal : OffsetFinder::DefaultUObjectSize;
-	const int32 Ret       = OffsetFinder::FindOffset(Infos, MinOffset, OffsetFinder::DefaultMaxOffsetScan);
+	const FScanRange Range = GetScanRange(EScanClass::PropertySubclass);
+	const int32 Ret        = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
 	if (Ret != OffsetFinder::OffsetNotFound)
 		this->StructProperty.Struct = Ret;
 
@@ -1908,8 +2634,8 @@ bool FInGenOffsets::Init_DelegateProperty_SignatureFunction()
 	Infos.push_back({const_cast<void*>(Delegate1), DelegateSignature});
 	Infos.push_back({const_cast<void*>(Delegate2), DelegateSignature});
 
-	const int32 MinOffset = this->Property.Offset_Internal != OffsetFinder::OffsetNotFound ? this->Property.Offset_Internal : OffsetFinder::DefaultUObjectSize;
-	const int32 Ret       = OffsetFinder::FindOffset(Infos, MinOffset, OffsetFinder::DefaultMaxOffsetScan);
+	const FScanRange Range = GetScanRange(EScanClass::PropertySubclass);
+	const int32 Ret        = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
 	if (Ret != OffsetFinder::OffsetNotFound)
 		this->DelegateProperty.SignatureFunction = Ret;
 
@@ -2005,63 +2731,155 @@ void FInSDKOffsets::InitLevelActorsOffset()
 {
 	this->ULevel.Actors = OffsetFinder::OffsetNotFound;
 
-	UEObject Level = nullptr;
-	uintptr_t Lvl  = 0x0;
+	/*
+	 * ULevel::Actors is not reflected and some games reorder ULevel, so every slot of every level is judged by
+	 * content: an array of live actors owned by that level, led by the level's WorldSettings (SortActorList keeps
+	 * it first). ActorsForGC holds actors of the same level but does not start with it.
+	 */
+	constexpr int32 kMaxDecidedLevels  = 64;
+	constexpr int32 kMaxCheckedActors  = 4096;
+	constexpr int32 kMaxArrayElements  = 1 << 24;
+	constexpr int32 kMinValidPercent   = 95;
 
-	const int MaxNumObjectsConsidered = ObjectArray::Num();
-	int NumObjectsConsidered          = 0;
+	UEClass LevelClass = ObjectArray::FindClassFast("Level");
+	if (!LevelClass)
+		LevelClass = ObjectArray::FindClassFast("level");
+
+	UEClass UObjectClass = ObjectArray::FindClassFast("Object");
+	if (!UObjectClass)
+		UObjectClass = ObjectArray::FindClassFast("object");
+
+	if (!LevelClass || !UObjectClass)
+	{
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitLevelActorsOffset: Level or Object class not found\n");
+		return;
+	}
+
+	// An encrypted pointer type is not an object property, so its raw value is never compared.
+	const UEProperty WorldSettingsProperty = LevelClass.FindMember("WorldSettings", EClassCastFlags::ObjectPropertyBase);
+	if (!WorldSettingsProperty)
+	{
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitLevelActorsOffset: ULevel::WorldSettings is not a reflected object property\n");
+		return;
+	}
+
+	const int32 WorldSettingsOffset = WorldSettingsProperty.GetOffset();
+	const int32 SearchStart         = UObjectClass.GetStructSize();
+	const int32 ArraySize           = static_cast<int32>(sizeof(TArray<void*>));
+
+	// Actors is not a property, so a slot that overlaps one cannot hold it.
+	std::vector<std::pair<int32, int32>> ReflectedRanges;
+	for (UEStruct Struct = LevelClass; Struct; Struct = Struct.GetSuper())
+	{
+		for (UEProperty Property : Struct.GetProperties())
+			ReflectedRanges.emplace_back(Property.GetOffset(), Property.GetOffset() + Property.GetSize() * std::max(1, Property.GetArrayDim()));
+	}
+
+	auto OverlapsReflected = [&](int32 Offset) -> bool
+	{
+		return std::any_of(ReflectedRanges.begin(), ReflectedRanges.end(), [&](const std::pair<int32, int32>& Range)
+		                   { return Offset < Range.second && Offset + ArraySize > Range.first; });
+	};
+
+	auto IsActorsArray = [&](uintptr_t Level, uintptr_t WorldSettings, int32 Offset) -> bool
+	{
+		const TArray<void*> Array = MD7::Globals::GMemory->Read<TArray<void*>>(Level + Offset);
+
+		if (!Array.GetDataPtr() || Array.Num() <= 0 || Array.Max() < Array.Num() || Array.Max() > kMaxArrayElements)
+			return false;
+
+		const uintptr_t Data = reinterpret_cast<uintptr_t>(Array.GetDataPtr());
+		if (MD7::Globals::GMemory->Read<uintptr_t>(Data) != WorldSettings)
+			return false;
+
+		std::vector<uintptr_t> Elements(std::min(Array.Num(), kMaxCheckedActors));
+		if (!MD7::Globals::GMemory->ReadBytes(Data, Elements.data(), Elements.size() * sizeof(uintptr_t)))
+			return false;
+
+		int32 NumNonNull = 0;
+		int32 NumOwned   = 0;
+
+		for (const uintptr_t Element : Elements)
+		{
+			if (!Element)
+				continue;
+
+			NumNonNull++;
+
+			if (!ObjectArray::IsLiveObject(Element))
+				continue;
+
+			const UEObject Actor(reinterpret_cast<void*>(Element));
+			if (Actor.IsA(EClassCastFlags::Actor) && reinterpret_cast<uintptr_t>(Actor.GetOuter().GetAddress()) == Level)
+				NumOwned++;
+		}
+
+		// Tolerates actors destroyed while the array is read.
+		return NumOwned * 100 >= NumNonNull * kMinValidPercent;
+	};
+
+	std::unordered_map<int32, int32> Votes;
+	int32 NumLevels    = 0;
+	int32 NumUndecided = 0;
+	int32 NumDecided   = 0;
 
 	for (UEObject Obj : ObjectArray())
 	{
-		if (NumObjectsConsidered++ >= MaxNumObjectsConsidered)
+		if (NumDecided >= kMaxDecidedLevels)
 			break;
 
 		if (Obj.HasAnyFlags(EObjectFlags::ClassDefaultObject) || !Obj.IsA(EClassCastFlags::Level))
 			continue;
 
-		Level = Obj;
-		Lvl   = reinterpret_cast<uintptr_t>(Obj.GetAddress());
-		break;
-	}
+		NumLevels++;
 
-	if (Lvl == 0x0)
-		return;
+		const uintptr_t Level         = reinterpret_cast<uintptr_t>(Obj.GetAddress());
+		const uintptr_t WorldSettings = MD7::Globals::GMemory->Read<uintptr_t>(Level + WorldSettingsOffset);
 
-	/*
-	class ULevel : public UObject
-	{
-	    FURL URL;
-	    TArray<AActor*> Actors;
-	    TArray<AActor*> GCActors;
-	};
-
-	SearchStart = sizeof(UObject) + sizeof(FURL)
-	SearchEnd = offsetof(ULevel, OwningWorld)
-	*/
-	UEClass UObjectClass = ObjectArray::FindClassFast("Object");
-	if (!UObjectClass)
-		UObjectClass = ObjectArray::FindClassFast("object");
-
-	const UEStruct FURLStruct = ObjectArray::FindObjectFast<UEStruct>("URL", EClassCastFlags::Struct);
-
-	const UEProperty Level_OwningWorldProperty = Level.GetClass().FindMember("OwningWorld");
-
-	if (!UObjectClass || !FURLStruct || !Level_OwningWorldProperty)
-		return;
-
-	const int32 SearchStart = UObjectClass.GetStructSize() + FURLStruct.GetStructSize();
-	const int32 SearchEnd   = Level_OwningWorldProperty.GetOffset();
-
-	for (int i = SearchStart; i <= (SearchEnd - int(sizeof(TArray<void*>))); i += sizeof(void*))
-	{
-		const auto ActorArray = MD7::Globals::GMemory->Read<TArray<void*>>(Lvl + i);
-
-		if (ActorArray.IsValid() && MD7::Globals::GMemory->IsAddressReadable(reinterpret_cast<uintptr_t>(ActorArray.GetDataPtr())))
+		if (!ObjectArray::IsLiveObject(WorldSettings))
 		{
-			this->ULevel.Actors = i;
-			return;
+			NumUndecided++;
+			continue;
 		}
+
+		const int32 SearchEnd = Obj.GetClass().GetStructSize() - ArraySize;
+		int32 Match           = OffsetFinder::OffsetNotFound;
+		int32 NumMatches      = 0;
+
+		for (int32 Offset = SearchStart; Offset <= SearchEnd; Offset += static_cast<int32>(sizeof(void*)))
+		{
+			if (OverlapsReflected(Offset) || !IsActorsArray(Level, WorldSettings, Offset))
+				continue;
+
+			Match = Offset;
+			NumMatches++;
+		}
+
+		if (NumMatches != 1)
+		{
+			NumUndecided++;
+			continue;
+		}
+
+		Votes[Match]++;
+		NumDecided++;
 	}
+
+	if (Votes.size() != 1)
+	{
+		std::string Candidates;
+		for (const auto& [Offset, Count] : Votes)
+			Candidates += fmt::format(" +0x{:X} ({})", Offset, Count);
+
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitLevelActorsOffset: No single slot holds the actor list in {} level(s) ({} undecided), candidates:{}\n",
+		                               NumLevels, NumUndecided, Candidates.empty() ? " none" : Candidates);
+		return;
+	}
+
+	this->ULevel.Actors = Votes.begin()->first;
+
+	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitLevelActorsOffset: ULevel::Actors at +0x{:X}, found in {}/{} level(s) ({} undecided)\n",
+	                               this->ULevel.Actors, NumDecided, NumLevels, NumUndecided);
 }
 
 void FInSDKOffsets::InitDatatableRowMapOffset()
@@ -2591,6 +3409,246 @@ void FInSDKOffsets::InitWeakObjectPtrSize()
 	this->WeakObjectProperty.SizeOf = AutoAttachParentProp.GetSize();
 }
 
+void FInSDKOffsets::InitObjectItemSerialNumber()
+{
+	/* ---- Detection tuning ---- */
+	constexpr int32 kMaxObjectsToScan = 40000; // objects visited, spread across the whole array
+	constexpr int32 kMaxSamples       = 256;   // weak pointers compared against their items
+	constexpr int32 kMinSamples       = 16;    // fewer would leave a match to chance
+	constexpr int32 kMinMatchPercent  = 95;    // an object destroyed since leaves a stale weak pointer behind
+	constexpr int32 kMaxRivalPercent  = 10;    // a second offset matching this often makes the answer ambiguous
+	constexpr int32 kMaxItemSize      = 0x40;
+	constexpr int32 kMaxArrayElements = 16;    // weak pointers read per TArray
+	constexpr int32 kMaxArrayStride   = 0x40;  // largest TArray element read, a delegate at most
+
+	this->FUObjectItem.SerialNumber = OffsetFinder::OffsetNotFound;
+
+	// Only the stock {ObjectIndex, ObjectSerialNumber} pair holds them as plain integers.
+	if (this->WeakObjectProperty.SizeOf != 0x8)
+	{
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitObjectItemSerialNumber: Weak object pointers are 0x{:X} bytes, not the stock pair, skipped.\n", this->WeakObjectProperty.SizeOf);
+		return;
+	}
+
+	const IObjectsLayout* ObjectsLayout = MD7::Globals::GLayouts.ObjectsLayout.get();
+	if (!ObjectsLayout)
+		return;
+
+	const bool bIsFixed       = ObjectsLayout->GetType() == EObjectsType::Array;
+	const int32 ItemSize      = bIsFixed ? static_cast<const FFixedUObjectArrayLayout*>(ObjectsLayout)->FUObjectItem.Size : static_cast<const FChunkedUObjectArrayLayout*>(ObjectsLayout)->FUObjectItem.Size;
+	const int32 ObjectFieldAt = bIsFixed ? static_cast<const FFixedUObjectArrayLayout*>(ObjectsLayout)->FUObjectItem.Object : static_cast<const FChunkedUObjectArrayLayout*>(ObjectsLayout)->FUObjectItem.Object;
+
+	if (ItemSize <= 0 || ItemSize > kMaxItemSize)
+		return;
+
+	// FScriptDelegate starts with the FWeakObjectPtr of the object it is bound to.
+	const int32 DelegateSize = this->DelegateProperty.SizeOf >= this->WeakObjectProperty.SizeOf ? this->DelegateProperty.SizeOf : 0;
+
+	/* Where weak pointers sit inside a struct: as members, inside struct members, as the bound object of a
+	   delegate, and as the elements of a TArray (Stride apart). Plain members are rarely set; delegates,
+	   multicast ones especially, hold most of them. */
+	struct FWeakArray
+	{
+		int32 Offset;
+		int32 Stride;
+	};
+
+	struct FWeakLayout
+	{
+		std::vector<int32> Pointers;
+		std::vector<FWeakArray> Arrays;
+	};
+
+	std::unordered_map<const void*, FWeakLayout> WeakLayouts;
+
+	std::function<const FWeakLayout&(const UEStruct&)> GetWeakLayout = [&](const UEStruct& Struct) -> const FWeakLayout&
+	{
+		const auto [It, bInserted] = WeakLayouts.try_emplace(Struct.GetAddress());
+
+		// Rehashing keeps references valid; an entry still being built reads as empty, which stops malformed recursion.
+		FWeakLayout& Result = It->second;
+		if (!bInserted)
+			return Result;
+
+		FWeakLayout Found;
+		if (const UEStruct Super = Struct.GetSuper())
+			Found = GetWeakLayout(Super);
+
+		for (UEProperty Prop : Struct.GetProperties())
+		{
+			const int32 Offset      = Prop.GetOffset();
+			const int32 ArrayDim    = std::max(1, Prop.GetArrayDim());
+			const int32 ElementSize = Prop.GetSize();
+
+			if (Prop.IsA(EClassCastFlags::WeakObjectProperty) || (DelegateSize && Prop.IsA(EClassCastFlags::DelegateProperty)))
+			{
+				for (int32 Element = 0; Element < ArrayDim; Element++)
+					Found.Pointers.push_back(Offset + Element * ElementSize);
+			}
+			else if (DelegateSize && Prop.IsA(EClassCastFlags::MulticastDelegateProperty) && !Prop.IsA(EClassCastFlags::MulticastSparseDelegateProperty))
+			{
+				// An inline multicast delegate is its invocation list, a TArray<FScriptDelegate>; a sparse one stores it elsewhere.
+				for (int32 Element = 0; Element < ArrayDim; Element++)
+					Found.Arrays.push_back({Offset + Element * ElementSize, DelegateSize});
+			}
+			else if (Prop.IsA(EClassCastFlags::ArrayProperty))
+			{
+				if (Prop.Cast<UEArrayProperty>().GetInnerProperty().IsA(EClassCastFlags::WeakObjectProperty))
+					Found.Arrays.push_back({Offset, this->WeakObjectProperty.SizeOf});
+			}
+			else if (Prop.IsA(EClassCastFlags::StructProperty))
+			{
+				const UEStruct Inner = Prop.Cast<UEStructProperty>().GetUnderlayingStruct();
+				if (!Inner)
+					continue;
+
+				const FWeakLayout& InnerLayout = GetWeakLayout(Inner);
+				for (int32 Element = 0; Element < ArrayDim; Element++)
+				{
+					const int32 Base = Offset + Element * ElementSize;
+					for (const int32 InnerOffset : InnerLayout.Pointers)
+						Found.Pointers.push_back(Base + InnerOffset);
+					for (const FWeakArray& InnerArray : InnerLayout.Arrays)
+						Found.Arrays.push_back({Base + InnerArray.Offset, InnerArray.Stride});
+				}
+			}
+		}
+
+		Result = std::move(Found);
+		return Result;
+	};
+
+	struct FWeakSample
+	{
+		int32 Index;
+		int32 SerialNumber;
+	};
+
+	std::vector<FWeakSample> Samples;
+	std::unordered_set<uint64> SeenPairs;
+	std::array<uint8, kMaxArrayElements * kMaxArrayStride> ArrayBytes{};
+
+	const int32 NumObjects = ObjectArray::Num();
+	const int32 Stride     = std::max(1, NumObjects / kMaxObjectsToScan);
+
+	auto AddSample = [&](const FWeakSample& Sample)
+	{
+		if (Sample.Index <= 0 || Sample.Index >= NumObjects || Sample.SerialNumber <= 0)
+			return;
+
+		if (SeenPairs.insert((static_cast<uint64>(static_cast<uint32>(Sample.Index)) << 32) | static_cast<uint32>(Sample.SerialNumber)).second)
+			Samples.push_back(Sample);
+	};
+
+	// Sampled across the whole array: the low indices are engine classes and CDOs, whose weak pointers are mostly unset.
+	for (int32 Index = 0; Index < NumObjects && static_cast<int32>(Samples.size()) < kMaxSamples; Index += Stride)
+	{
+		const UEObject Instance = ObjectArray::GetByIndex(Index);
+		if (!Instance)
+			continue;
+
+		const UEClass Class = Instance.GetClass();
+		if (!Class)
+			continue;
+
+		const uintptr_t InstanceAddr = reinterpret_cast<uintptr_t>(Instance.GetAddress());
+		const FWeakLayout& Weak      = GetWeakLayout(Class);
+
+		for (const int32 Offset : Weak.Pointers)
+		{
+			FWeakSample Sample{};
+			if (MD7::Globals::GMemory->ReadBytes(InstanceAddr + Offset, &Sample, sizeof(Sample)) == sizeof(Sample))
+				AddSample(Sample);
+		}
+
+		for (const FWeakArray& Array : Weak.Arrays)
+		{
+			if (Array.Stride < static_cast<int32>(sizeof(FWeakSample)) || Array.Stride > kMaxArrayStride)
+				continue;
+
+			struct
+			{
+				uintptr_t Data;
+				int32 Num;
+				int32 Max;
+			} Header{};
+
+			if (MD7::Globals::GMemory->ReadBytes(InstanceAddr + Array.Offset, &Header, sizeof(Header)) != sizeof(Header) || !Header.Data || Header.Num <= 0 || Header.Num > Header.Max)
+				continue;
+
+			const int32 Count       = std::min(Header.Num, kMaxArrayElements);
+			const size_t BytesToRead = static_cast<size_t>(Count) * Array.Stride;
+
+			if (MD7::Globals::GMemory->ReadBytes(Header.Data, ArrayBytes.data(), BytesToRead) != BytesToRead)
+				continue;
+
+			for (int32 Element = 0; Element < Count; Element++)
+			{
+				FWeakSample Sample{};
+				std::memcpy(&Sample, ArrayBytes.data() + static_cast<size_t>(Element) * Array.Stride, sizeof(Sample));
+				AddSample(Sample);
+			}
+		}
+	}
+
+	if (static_cast<int32>(Samples.size()) < kMinSamples)
+	{
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitObjectItemSerialNumber: Only {} set weak pointer(s) found, {} needed.\n", Samples.size(), kMinSamples);
+		return;
+	}
+
+	std::vector<std::pair<void*, int32>> ItemSerials;
+	ItemSerials.reserve(Samples.size());
+
+	for (const FWeakSample& Sample : Samples)
+	{
+		if (const uintptr_t ItemAddr = IProfile::GetObjectItemAddress(MD7::Globals::GObjects, *ObjectsLayout, Sample.Index))
+			ItemSerials.emplace_back(reinterpret_cast<void*>(ItemAddr), Sample.SerialNumber);
+	}
+
+	// The object pointer's own bytes are not a candidate.
+	std::vector<int32> Excluded;
+	for (int32 Offset = ObjectFieldAt; Offset < ObjectFieldAt + static_cast<int32>(sizeof(void*)); Offset += sizeof(int32))
+		Excluded.push_back(Offset);
+
+	const int32 ScanEnd = ItemSize - static_cast<int32>(sizeof(int32)) + 1;
+
+	int32 BestCount  = 0;
+	int32 NumSamples = 0;
+	const int32 Best = OffsetFinder::FindOffsetByScore<sizeof(int32)>(ItemSerials, 0, ScanEnd, &BestCount, &NumSamples, Excluded);
+
+	int32 Rival = 0;
+	if (Best != OffsetFinder::OffsetNotFound)
+	{
+		Excluded.push_back(Best);
+		OffsetFinder::FindOffsetByScore<sizeof(int32)>(ItemSerials, 0, ScanEnd, &Rival, nullptr, Excluded);
+	}
+
+	/* A weak pointer that outlived its object finds the item's serial reset to 0: freed, or reused by an object
+	   nothing has weakly referenced yet. That says nothing about the offset, so such pointers are left out of the
+	   match rate; level streaming can leave many of them behind. */
+	int32 Stale = 0;
+	if (Best != OffsetFinder::OffsetNotFound)
+	{
+		for (const auto& [ItemAddr, SerialNumber] : ItemSerials)
+		{
+			if (MD7::Globals::GMemory->Read<int32>(reinterpret_cast<uintptr_t>(ItemAddr) + Best) == 0)
+				Stale++;
+		}
+	}
+
+	const int32 Live = NumSamples - Stale;
+
+	if (Best == OffsetFinder::OffsetNotFound || Live < kMinSamples || BestCount * 100 < Live * kMinMatchPercent || Rival * 100 > Live * kMaxRivalPercent)
+	{
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitObjectItemSerialNumber: No item offset holds the serial number: best +0x{:X} matches {}/{} weak pointer(s) ({} stale), next best {}.\n", Best, BestCount, NumSamples, Stale, Rival);
+		return;
+	}
+
+	this->FUObjectItem.SerialNumber = Best;
+	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitObjectItemSerialNumber: FUObjectItem.SerialNumber at +0x{:X}, {}/{} weak pointer(s) match their item ({} stale).\n", Best, BestCount, NumSamples, Stale);
+}
+
 void FInSDKOffsets::InitTDelegateSize()
 {
 	/* If the AudioComponent class or the OnQueueSubtitles member weren't found, fallback to looping MD7::Globals::GObjects and looking for a Delegate. */
@@ -3008,64 +4066,6 @@ void FInSDKOffsets::InitProcessEvent()
 		MD7::Globals::GLogger.FmtWrite(ELogLevel::Debug, "InitProcessEvent: Resolved {} memset and {} memcpy import slot(s).\n", MemSetSlots.size(), MemCopySlots.size());
 	}
 
-	/*
-	 * Maps a call target onto the import slot it ends up loading from, or 0 when the target is
-	 * an ordinary function. A call never lands on the slot itself: it reaches a stub that loads
-	 * from it, and on ARM32 a long-branch veneer sits in front of that stub as well, because the
-	 * PLT is routinely further away than a BL can reach.
-	 */
-	auto ResolveImportSlot = [](uintptr_t Target) -> uintptr_t
-	{
-		auto Insn = [](uintptr_t At) -> uint32_t
-		{
-			return MD7::Globals::GMemory->IsAddressReadable(At, sizeof(uint32_t)) ? MD7::Globals::GMemory->Read<uint32_t>(At) : 0;
-		};
-
-		if (MD7::Globals::GArchDecoder->Arch() == EArch::Arm64)
-		{
-			// ADRP x16, page ; LDR x16/x17, [x16, #off]
-			const uint32_t Adrp = Insn(Target);
-			const uint32_t Ldr  = Insn(Target + 4);
-			if ((Adrp & 0x9F00001F) != 0x90000010 || (Ldr & 0xFFC003E0) != 0xF9400200)
-				return 0;
-
-			int64_t Imm = static_cast<int64_t>((((Adrp >> 5) & 0x7FFFF) << 2) | ((Adrp >> 29) & 3));
-			if (Imm & (1LL << 20))
-				Imm -= (1LL << 21);
-
-			return ((Target & ~static_cast<uintptr_t>(0xFFF)) + (Imm << 12)) + ((Ldr >> 10) & 0xFFF) * 8;
-		}
-
-		// ARM32: rotate-right encoded immediates throughout.
-		auto Expand = [](uint32_t Encoded) -> uint32_t
-		{
-			const uint32_t Rotate = ((Encoded >> 8) & 0xF) * 2;
-			const uint32_t Value  = Encoded & 0xFF;
-			return Rotate ? ((Value >> Rotate) | (Value << (32 - Rotate))) : Value;
-		};
-
-		uintptr_t Stub = Target;
-
-		// MOVW r12,#lo ; MOVT r12,#hi ; ADD r12,r12,pc ; BX r12
-		const uint32_t MovW = Insn(Stub);
-		const uint32_t MovT = Insn(Stub + 4);
-		if ((MovW & 0x0FF0F000) == 0x0300C000 && (MovT & 0x0FF0F000) == 0x0340C000 && Insn(Stub + 8) == 0xE08CC00F)
-		{
-			const uint32_t Lo = ((MovW >> 4) & 0xF000) | (MovW & 0xFFF);
-			const uint32_t Hi = ((MovT >> 4) & 0xF000) | (MovT & 0xFFF);
-			Stub              = static_cast<uintptr_t>(Lo | (Hi << 16)) + (Stub + 8 + 8);
-		}
-
-		// ADD r12,pc,#a ; ADD r12,r12,#b ; LDR pc,[r12,#c]!
-		const uint32_t Add1 = Insn(Stub);
-		const uint32_t Add2 = Insn(Stub + 4);
-		const uint32_t Load = Insn(Stub + 8);
-		if ((Add1 & 0x0FFFF000) != 0x028FC000 || (Add2 & 0x0FFFF000) != 0x028CC000 || (Load & 0x0FFFF000) != 0x05BCF000)
-			return 0;
-
-		return (Stub + 8) + Expand(Add1 & 0xFFF) + Expand(Add2 & 0xFFF) + (Load & 0xFFF);
-	};
-
 	/* Why a walk ended and what it saw, so a slot's score can be explained rather than guessed at. */
 	struct FScanTrace
 	{
@@ -3109,9 +4109,9 @@ void FInSDKOffsets::InitProcessEvent()
 		while (Cursor + 2 <= Code.size())
 		{
 			/*
-			 * Matched on the raw word, ahead of the decode below: the signed-offset STP is
-			 * not a form KittyAsm recognises, so those instructions never produce a
-			 * successful decode and would be invisible to any NormalizedInsn-based test.
+			 * Matched on the raw word, ahead of the decode below: the signed-offset STP
+			 * normalizes to a generic Other, which no NormalizedInsn-based test can tell
+			 * apart from any other store.
 			 */
 			if (bIsArm64 && Cursor + sizeof(uint32_t) <= Code.size())
 			{
@@ -3158,7 +4158,8 @@ void FInSDKOffsets::InitProcessEvent()
 				break;
 			}
 
-			if (Insn.Kind == NormalizedInsn::EKind::Return)
+			// A conditional return (ARM32) is an early exit; the function's body continues past it.
+			if (Insn.Kind == NormalizedInsn::EKind::Return && !Insn.bConditional)
 				bSeenReturn = true;
 
 			const bool bValidDest = Insn.Dest >= 0 && Insn.Dest < RegCount;
@@ -3208,8 +4209,9 @@ void FInSDKOffsets::InitProcessEvent()
 			case NormalizedInsn::EKind::MoveImm:
 				if (bValidDest)
 				{
+					// A composing half only completes an address whose other half is already known.
 					RegValue[Insn.Dest]  = Insn.bComposes ? (RegValue[Insn.Dest] | static_cast<uintptr_t>(Insn.Value)) : static_cast<uintptr_t>(Insn.Value);
-					bRegKnown[Insn.Dest] = Insn.bAddressLike || Insn.bComposes;
+					bRegKnown[Insn.Dest] = Insn.bAddressLike && (!Insn.bComposes || bRegKnown[Insn.Dest]);
 
 					if (Insn.bAddressLike && ReferencesObjectArray(RegValue[Insn.Dest]))
 						Signals.bObjectsArray = true;
@@ -3267,8 +4269,8 @@ void FInSDKOffsets::InitProcessEvent()
 						Signals.bObjectsArray = true;
 
 					// Carry the loaded word forward so a following ADD that steps to the
-					// embedded sub-struct still resolves.
-					if (bValidDest && Insn.Kind == NormalizedInsn::EKind::Load && MD7::Globals::GMemory->IsAddressReadable(Accessed))
+					// embedded sub-struct still resolves. Only a pointer-sized load yields a pointer.
+					if (bValidDest && Insn.Kind == NormalizedInsn::EKind::Load && Insn.AccessWidth == sizeof(uintptr_t) && MD7::Globals::GMemory->IsAddressReadable(Accessed))
 					{
 						RegValue[Insn.Dest]  = MD7::Globals::GMemory->Read<uintptr_t>(Accessed);
 						bRegKnown[Insn.Dest] = RegValue[Insn.Dest] != 0;
@@ -3294,7 +4296,8 @@ void FInSDKOffsets::InitProcessEvent()
 			case NormalizedInsn::EKind::Call:
 				if (Insn.Value != 0 && (!MemSetSlots.empty() || !MemCopySlots.empty()))
 				{
-					const uintptr_t Slot = ResolveImportSlot(static_cast<uintptr_t>(Insn.Value));
+					// A call reaches a stub that jumps through the slot, never the slot itself.
+					const uintptr_t Slot = MD7::Globals::GArchDecoder->FindImportSlot(MD7::Globals::GMemory.get(), Insn.Value);
 					if (Slot != 0)
 					{
 						if (std::find(MemSetSlots.begin(), MemSetSlots.end(), Slot) != MemSetSlots.end())
@@ -3318,6 +4321,12 @@ void FInSDKOffsets::InitProcessEvent()
 			default:
 				if (bValidDest)
 					bRegKnown[Insn.Dest] = false;
+
+				if (Insn.Dest2 >= 0 && Insn.Dest2 < RegCount)
+					bRegKnown[Insn.Dest2] = false;
+
+				if (Insn.bWritesBackBase && bValidBase)
+					bRegKnown[Insn.Base] = false;
 				break;
 			}
 
@@ -3536,4 +4545,8 @@ void FInSDKOffsets::Init()
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "Finding size of MulticastInlineDelegateProperty...\n");
 	this->InitTMulticastInlineDelegateSize();
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "MulticastInlineDelegateProperty.SizeOf = 0x{:X}\n", (uint32_t)MulticastInlineDelegateProperty.SizeOf);
+
+	// Delegates hold most weak pointers, so this runs once their sizes are known.
+	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "Finding FUObjectItem.SerialNumber...\n");
+	this->InitObjectItemSerialNumber();
 }

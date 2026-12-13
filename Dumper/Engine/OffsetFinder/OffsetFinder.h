@@ -24,6 +24,9 @@ namespace OffsetFinder
 	/// @brief Upper bound suited to the small UE structs; a larger type has to pass its own.
 	constexpr int32_t DefaultMaxOffsetScan = 0x1A0;
 
+	/// @brief Counts the code sites that access a global's address. Set while a code index is loaded, empty otherwise.
+	inline std::function<size_t(uintptr_t Address)> CountCodeReferences;
+
 	/*
 	 * DecryptFn, when set, is applied to each probed value. A field whose value is encrypted in
 	 * memory never matches the expected one otherwise, so the offset is simply never found.
@@ -37,7 +40,8 @@ namespace OffsetFinder
 				MD7::Globals::GLogger.FmtWrite(ELogLevel::Error, "FindOffset is skipping ObjectValuePair[{}] because .first is nullptr.\n", i);
 		}
 
-		int HighestFoundOffset = MinOffset;
+		// The scan steps by the member's alignment, so it has to start on it too; an unaligned start never reaches the member.
+		int HighestFoundOffset = (MinOffset + Alignement - 1) / Alignement * Alignement;
 		bool bFoundOffset      = false;
 
 		for (int i = 0; i < int(ObjectValuePair.size()); i++)
@@ -102,7 +106,7 @@ namespace OffsetFinder
 		int32_t BestOffset = OffsetNotFound;
 		int32_t BestScore  = 0;
 
-		for (int32_t Off = MinOffset; Off < MaxOffset; Off += Alignement)
+		for (int32_t Off = (MinOffset + Alignement - 1) / Alignement * Alignement; Off < MaxOffset; Off += Alignement)
 		{
 			if (std::find(ExcludeOffsets.begin(), ExcludeOffsets.end(), Off) != ExcludeOffsets.end())
 				continue;
@@ -422,6 +426,10 @@ namespace OffsetFinder
 
 	/**
 	 * @brief Resolves each class's static instance pointer offset within the Unreal module.
+	 *
+	 * Every live instance is a candidate target (a world is only accepted when it is the one
+	 * GEngine->GameViewport->World shows, if that is known). Slots the game rewrites while running are
+	 * dropped, and the slot code accesses most wins, since the real global is referenced everywhere.
 	 *
 	 * @param ClassNames Names of the classes to resolve (e.g. "Engine", "World").
 	 * @return Module offsets keyed by class name; a name absent from the map could not be resolved.

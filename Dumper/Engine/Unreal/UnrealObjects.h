@@ -16,7 +16,7 @@ class UEProperty;
 class UEFFieldClass
 {
 protected:
-	uint8* Class;
+	uint8* Class = nullptr;
 
 public:
 	UEFFieldClass()                                = default;
@@ -42,7 +42,7 @@ public:
 class UEFField
 {
 protected:
-	uint8* Field;
+	uint8* Field = nullptr;
 
 public:
 	UEFField()                           = default;
@@ -84,7 +84,7 @@ private:
 	static void (*PE)(void*, void*, void*);
 
 protected:
-	uint8* Object;
+	uint8* Object = nullptr;
 
 public:
 	UEObject() = default;
@@ -205,6 +205,11 @@ public:
 	UEProperty FindMember(const std::string& MemberName, EClassCastFlags TypeFlags = EClassCastFlags::None) const;
 
 	bool HasMembers() const;
+
+private:
+	/// @brief First field of each super's own chain. A struct that adds nothing can point its chain at
+	///        its super's, so the walk over its own members stops at any of these.
+	std::vector<uintptr_t> GetInheritedChainStarts() const;
 };
 
 class UEFunction : public UEStruct
@@ -241,7 +246,7 @@ public:
 class UEProperty
 {
 protected:
-	uint8* Base;
+	uint8* Base = nullptr;
 
 public:
 	UEProperty()                             = default;

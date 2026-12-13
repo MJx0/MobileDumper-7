@@ -22,7 +22,7 @@ using FImplementedInterface = TImplementedInterface<class UEClass>;
 class FName
 {
 private:
-	const uint8* Address;
+	const uint8* Address = nullptr;
 
 public:
 	FName() = default;
