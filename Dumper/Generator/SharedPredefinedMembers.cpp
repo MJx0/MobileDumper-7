@@ -1,5 +1,9 @@
 #include "SharedPredefinedMembers.h"
 
+#include <algorithm>
+
+#include "../Settings.h"
+
 #include "../Engine/OffsetFinder/Offsets.h"
 #include "../Engine/Unreal/ObjectArray.h"
 
@@ -37,12 +41,12 @@ void InitCorePredefinedMembers(PredefinedMemberLookupMapType& OutMembers)
 	    {
 	        PredefinedMember{
 	            .Comment           = "So, here's a RowMap. Good luck with it.",
-	            .Type              = "TMap<class FName, uint8*>",
+	            .Type              = InternalSettings::bUseCompactHashContainers ? "TCompactMap<class FName, uint8*>" : "TMap<class FName, uint8*>",
 	            .Name              = "RowMap",
 	            .Offset            = MD7::Globals::GInSDKOffsets.UDataTable.RowMap,
-	            .Size              = sizeof(TMap<int, int>),
+	            .Size              = InternalSettings::bUseCompactHashContainers ? static_cast<int32>(sizeof(TArray<int>)) : static_cast<int32>(sizeof(TMap<int, int>)),
 	            .ArrayDim          = 0x1,
-	            .Alignment         = alignof(TMap<int, int>),
+	            .Alignment         = InternalSettings::bUseCompactHashContainers ? static_cast<int32>(alignof(TArray<int>)) : static_cast<int32>(alignof(TMap<int, int>)),
 	            .bIsStatic         = false,
 	            .bIsZeroSizeMember = false,
 	            .bIsBitField       = false,
@@ -328,4 +332,65 @@ void InitCorePredefinedMembers(PredefinedMemberLookupMapType& OutMembers)
 		                                 .bIsBitField       = false,
 		                                 .BitIndex          = 0xFF});
 	}
+}
+int32 FindFreeOffset(const std::vector<PredefinedMember>& Properties, int32 Size, int32 Alignment)
+{
+	std::vector<std::pair<int32, int32>> Ranges;
+
+	for (const auto& Property : Properties)
+	{
+		if (Property.bIsStatic || Property.bIsZeroSizeMember)
+			continue;
+
+		int32 Start = Property.Offset;
+		int32 End   = Property.Offset + Property.Size * Property.ArrayDim;
+
+		Ranges.emplace_back(Start, End);
+	}
+
+	std::sort(Ranges.begin(), Ranges.end());
+
+	int32 Offset = 0;
+
+	for (const auto& [Start, End] : Ranges)
+	{
+		// Align candidate offset.
+		Offset = (Offset + Alignment - 1) & ~(Alignment - 1);
+
+		// Fits before this member.
+		if (Offset + Size <= Start)
+			return Offset;
+
+		// Move past this member.
+		Offset = std::max(Offset, End);
+	}
+
+	// Align the offset after the last member.
+	return (Offset + Alignment - 1) & ~(Alignment - 1);
+}
+
+int32 GetFFieldVariantSize()
+{
+	/*
+	 * The mask variant is one pointer. Without a mask it is usually the padded { void*, bool },
+	 * but a game can store the bare pointer: when the next known field leaves less room than the
+	 * padded shape needs, only the bare pointer fits.
+	 */
+	constexpr int32 PaddedSize = sizeof(void*) * 2;
+
+	if (InternalSettings::bUseMaskForFieldOwner)
+		return sizeof(void*);
+
+	if (MD7::Globals::GOffsets.FField.Owner < 0)
+		return PaddedSize;
+
+	int32 NextOffset = MD7::Globals::GOffsets.Property.SizeOf;
+	for (const int32 Candidate : {MD7::Globals::GOffsets.FField.Class, MD7::Globals::GOffsets.FField.Next, MD7::Globals::GOffsets.FField.Name, MD7::Globals::GOffsets.FField.EditorOnlyMetadata,
+	                              MD7::Globals::GOffsets.Property.ArrayDim, MD7::Globals::GOffsets.Property.ElementSize, MD7::Globals::GOffsets.Property.PropertyFlags, MD7::Globals::GOffsets.Property.Offset_Internal})
+	{
+		if (Candidate > MD7::Globals::GOffsets.FField.Owner && Candidate < NextOffset)
+			NextOffset = Candidate;
+	}
+
+	return (NextOffset - MD7::Globals::GOffsets.FField.Owner) < PaddedSize ? static_cast<int32>(sizeof(void*)) : PaddedSize;
 }

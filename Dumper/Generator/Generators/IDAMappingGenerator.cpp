@@ -584,19 +584,29 @@ uint32 IDAMappingGenerator::GeneratePredefinedTypes(std::stringstream& StructDat
         };
 	}
 
+	// FUObjectItem: { UObject* Object; ... padding to FUObjectItemSize } runtime offsets, plus the serial number when found
+	auto AddObjectItem = [&](int32 Size, int32 ObjectOffset)
+	{
+		PredefinedStruct& T = AddPredef("FUObjectItem", Size, PtrSize);
+		T.Properties        = {
+            IDA_MEMBER_AT("void*", "Object", ObjectOffset, PtrSize, alignof(void*)),
+        };
+
+		const int32 SerialNumber = MD7::Globals::GInSDKOffsets.FUObjectItem.SerialNumber;
+		if (SerialNumber != -1 && SerialNumber + static_cast<int32>(sizeof(int32)) <= Size)
+		{
+			T.Properties.push_back(IDA_MEMBER_AT("int32", "SerialNumber", SerialNumber, sizeof(int32), alignof(int32)));
+			std::sort(T.Properties.begin(), T.Properties.end(), ComparePredefinedMembers);
+		}
+	};
+
 	// TUObjectArray: chunked vs fixed layout
 	if (MD7::Globals::GLayouts.ObjectsLayout->GetType() == EObjectsType::Chunked)
 	{
 		const auto Layout           = reinterpret_cast<FChunkedUObjectArrayLayout*>(MD7::Globals::GLayouts.ObjectsLayout.get());
 		const int32 ObjectArraySize = std::max({FieldEnd(Layout->Objects, PtrSize), FieldEnd(Layout->MaxElements, (int32)sizeof(int32)), FieldEnd(Layout->NumElements, (int32)sizeof(int32)), FieldEnd(Layout->MaxChunks, (int32)sizeof(int32)), FieldEnd(Layout->NumChunks, (int32)sizeof(int32))});
 
-		// FUObjectItem: { UObject* Object; ... padding to FUObjectItemSize } runtime offsets
-		{
-			PredefinedStruct& T = AddPredef("FUObjectItem", Layout->FUObjectItem.Size, PtrSize);
-			T.Properties        = {
-                IDA_MEMBER_AT("void*", "Object", Layout->FUObjectItem.Object, PtrSize, alignof(void*)),
-            };
-		}
+		AddObjectItem(Layout->FUObjectItem.Size, Layout->FUObjectItem.Object);
 
 		PredefinedStruct& T = AddPredef("TUObjectArray", ObjectArraySize, PtrSize);
 		T.Properties        = {
@@ -623,13 +633,7 @@ uint32 IDAMappingGenerator::GeneratePredefinedTypes(std::stringstream& StructDat
 		const auto Layout           = reinterpret_cast<FFixedUObjectArrayLayout*>(MD7::Globals::GLayouts.ObjectsLayout.get());
 		const int32 ObjectArraySize = (std::max)({FieldEnd(Layout->Objects, PtrSize), FieldEnd(Layout->MaxObjects, (int32)sizeof(int32)), FieldEnd(Layout->NumObjects, (int32)sizeof(int32))});
 
-		// FUObjectItem: { UObject* Object; ... padding to FUObjectItemSize } runtime offsets
-		{
-			PredefinedStruct& T = AddPredef("FUObjectItem", Layout->FUObjectItem.Size, PtrSize);
-			T.Properties        = {
-                IDA_MEMBER_AT("void*", "Object", Layout->FUObjectItem.Object, PtrSize, alignof(void*)),
-            };
-		}
+		AddObjectItem(Layout->FUObjectItem.Size, Layout->FUObjectItem.Object);
 
 		PredefinedStruct& T = AddPredef("TUObjectArray", ObjectArraySize, PtrSize);
 		T.Properties        = {
@@ -701,18 +705,39 @@ uint32 IDAMappingGenerator::GeneratePredefinedTypes(std::stringstream& StructDat
         };
 	}
 
-	// FField: { void* VTable; FFieldClass* ClassPrivate; FFieldVariant Owner; FField* Next; FName Name; int32 ObjFlags; }
+	// FField at the detected offsets; games reorder it, so a fixed declaration order does not hold.
 	if (InternalSettings::bUseFProperty)
 	{
-		PredefinedStruct& T = AddPredef("FField", PtrSize * 4 + FNameSize + (int32)sizeof(int32), PtrSize);
-		T.Properties        = {
-            IDA_MEMBER_AT("void*", "VTable", 0, PtrSize, alignof(void*)),
-            IDA_MEMBER_AT("void*", "ClassPrivate", PtrSize, PtrSize, alignof(void*)),
-            IDA_MEMBER_AT("void*", "Owner", PtrSize * 2, PtrSize, alignof(void*)),
-            IDA_MEMBER_AT("struct FField*", "Next", PtrSize * 3, PtrSize, alignof(void*)),
-            IDA_MEMBER_AT("struct FName", "Name", PtrSize * 4, FNameSize, alignof(int32)),
-            IDA_MEMBER_AT("int32", "ObjFlags", PtrSize * 4 + FNameSize, sizeof(int32), alignof(int32)),
-        };
+		const int32 OwnerSize = GetFFieldVariantSize();
+
+		std::vector<PredefinedMember> Members = {
+		    IDA_MEMBER_AT("void*", "VTable", MD7::Globals::GOffsets.FField.Vft, PtrSize, alignof(void*)),
+		    IDA_MEMBER_AT("void*", "ClassPrivate", MD7::Globals::GOffsets.FField.Class, PtrSize, alignof(void*)),
+		    IDA_MEMBER_AT("void*", "Owner", MD7::Globals::GOffsets.FField.Owner, OwnerSize, alignof(void*)),
+		    IDA_MEMBER_AT("struct FField*", "Next", MD7::Globals::GOffsets.FField.Next, PtrSize, alignof(void*)),
+		    IDA_MEMBER_AT("struct FName", "Name", MD7::Globals::GOffsets.FField.Name, FNameSize, alignof(int32)),
+		};
+
+		// Only where it was found, as in the C++ SDK.
+		if (MD7::Globals::GOffsets.FField.Flags != -1)
+			Members.push_back(IDA_MEMBER_AT("int32", "ObjFlags", MD7::Globals::GOffsets.FField.Flags, sizeof(int32), alignof(int32)));
+
+		int32 Size = 0;
+		for (PredefinedMember& Member : Members)
+		{
+			Size = std::max(Size, FieldEnd(Member.Offset, Member.Size));
+
+			// Only the pointer of the variant is typed; a trailing flag stays padding.
+			if (Member.Name == "Owner")
+				Member.Size = PtrSize;
+		}
+
+		std::erase_if(Members, [](const PredefinedMember& Member)
+		{ return Member.Offset < 0; });
+		std::sort(Members.begin(), Members.end(), ComparePredefinedMembers);
+
+		PredefinedStruct& T = AddPredef("FField", Utils::Memory::AlignUp(Size, PtrSize), PtrSize);
+		T.Properties        = std::move(Members);
 	}
 
 	// FText

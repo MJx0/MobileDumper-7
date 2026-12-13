@@ -21,8 +21,9 @@ struct FSettings
 		/// Leave empty so the platform backend auto-selects the UE module
 		std::string UnrealModuleName;
 
-		/// Read limit when no explicit length field is available in the target engine version.
-		int32 MaxFNameLen = 512;
+		/// Longest name accepted, also the read limit when the engine stores no length field.
+		/// Matches UE's NAME_SIZE; pool entries hold up to 1023 characters (e.g. Verse function signatures).
+		int32 MaxFNameLen = 1024;
 	} General;
 
 	struct Generator
@@ -87,6 +88,10 @@ struct FSettings
 		/// generated source file.  Empty string disables PCH emission.
 		std::string PrecompiledHeaderFileName = "";
 
+		/// Extra @c #include lines for Basic.cpp, written at global scope before Basic.hpp,
+		/// for headers a custom function body needs.  Empty string adds none.
+		std::string BasicCppIncludes = "";
+
 		/// Prefix prepended to every generated filename (e.g. @c "MyGame_").
 		/// Empty string uses the package name without a prefix.
 		std::string FilePrefix = "";
@@ -127,8 +132,16 @@ struct FSettings
 			std::string GetNameByIndexFuncBody = "";
 
 			/// Override body for @c InSDKUtils::GetObjectByIndex().
-			/// Empty emits a default built for the layout that was detected.
+			/// Empty emits a default that returns the item's @c FUObjectItem::GetObject().
 			std::string GetObjectByIndexFuncBody = "";
+
+			/// Override body for @c InSDKUtils::GetObjectItemByIndex().
+			/// Empty emits a default built for the layout that was detected.
+			std::string GetObjectItemByIndexFuncBody = "";
+
+			/// Override body for @c FUObjectItem::GetObject(), for an item that does not hold its object as one plain pointer.
+			/// Empty emits a default that passes the Object field through @c DecryptionUtils::DecryptFObjectItemEntry.
+			std::string ObjectItemGetObjectFuncBody = "";
 
 			/// Customisable body for @c InSDKUtils::CallGameFunction.
 			std::string CallGameFunction =
@@ -167,6 +180,11 @@ struct FSettings
 			/// Override body for @c DecryptionUtils::DecryptFNameEntry(uintptr_t, int32).
 			/// Empty emits a default that returns the address unchanged.
 			std::string DecryptFNameEntryFuncBody = "";
+
+			/// Override body for @c DecryptionUtils::DecryptFNameStringAddr(uintptr_t).
+			/// Takes the entry's default inline-character address and returns where its
+			/// characters actually are. Empty emits a default that returns it unchanged.
+			std::string DecryptFNameStringAddrFuncBody = "";
 
 			/// Override body for @c DecryptionUtils::DecryptObjectsChunk(uintptr_t, int32).
 			/// Empty emits a default that returns the address unchanged.
@@ -299,11 +317,6 @@ namespace InternalSettings
 	/// older @c TNameEntryArray.
 	inline bool bUseNamePool = false;
 
-	/// Whether @c UObject::Name precedes @c UObject::Class in memory.  Affects
-	/// the @c FName size calculation in fixup code; unused after
-	/// @c MD7::Globals::GOffsets.Init().
-	inline bool bIsObjectNameBeforeClass = false;
-
 	/// Whether FNames are case-preserving, adding a @c int32 DisplayIndex field
 	/// to the @c FName struct.
 	inline bool bUseCasePreservingName = false;
@@ -327,6 +340,10 @@ namespace InternalSettings
 	/// Whether @c UEProperty::ArrayDim is stored as @c uint8 instead of the
 	/// standard @c int32.
 	inline bool bUseUint8ArrayDim = false;
+
+	/// Whether TMap/TSet are compact hash containers: elements stored densely like a TArray,
+	/// followed by their hash in the same allocation, instead of the sparse-array TSet.
+	inline bool bUseCompactHashContainers = false;
 
 	/// Whether the engine uses @c char16_t for FName strings (UE 4.21+).
 	/// Auto-detected by @c UEAnalyzer::GetTCharKind() and @c FInSDKOffsets::InitFText().
@@ -366,4 +383,7 @@ namespace InternalSettings
 
 	/// Detect and set @c bUseUint8ArrayDim.
 	extern void InitArrayDimSizeSettings();
+
+	/// Detect and set @c bUseCompactHashContainers.
+	extern void InitHashContainerSettings();
 }

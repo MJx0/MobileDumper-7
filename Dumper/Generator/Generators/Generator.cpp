@@ -8,6 +8,7 @@
 #include "../../Architecture/IArchDecoder.h"
 #include "../../Engine/OffsetFinder/DecryptCallbacks.h"
 #include "../../Engine/OffsetFinder/Layouts.h"
+#include "../../Engine/OffsetFinder/OffsetFinder.h"
 #include "../../Engine/OffsetFinder/Offsets.h"
 #include "../../Engine/Unreal/NameArray.h"
 #include "../../Engine/Unreal/ObjectArray.h"
@@ -516,15 +517,25 @@ bool Generator::InitNames(std::string& OutErrorString)
 
 			const uintptr_t HeaderAddr = EntryAddr + PoolLayout->FNameEntry.Header;
 			const uint16 Header        = MD7::Globals::GDecryptCallbacks.NamePool.FNameEntry.Header({.Address = HeaderAddr, .RawValue = MD7::Globals::GMemory->Read<uint16>(HeaderAddr)});
-			const int32 NameLen        = PoolLayout->FNameEntry.GetLength(Header);
+			const int32 NameLen = PoolLayout->FNameEntry.GetLength(Header);
+			const bool bIsWide  = PoolLayout->FNameEntry.GetIsWide(Header);
+
+			if (NameLen == 0 && PoolLayout->FNameEntry.GetEntryByteSize)
+			{
+				const int32 EntryBytes = PoolLayout->FNameEntry.IsRedirectPadding(EntryAddr, NameLen) ? PoolLayout->FNameEntry.Stride : PoolLayout->FNameEntry.GetEntryByteSize(Header, 0, false);
+				Idx += Utils::Memory::AlignUp(EntryBytes, PoolLayout->FNameEntry.Stride) / PoolLayout->FNameEntry.Stride;
+				continue;
+			}
 
 			/* Length 0 marks an entry whose payload is an id/number pair rather than characters;
 			   its size is not derivable from the header, so stop rather than guess a stride. */
 			if (NameLen <= 0)
 				break;
 
-			const int32 CharSize   = PoolLayout->FNameEntry.GetIsWide(Header) ? (InternalSettings::bUseChar16String ? 2 : 4) : 1;
-			const int32 EntryBytes = PoolLayout->FNameEntry.String + (NameLen * CharSize);
+			const int32 CharSize   = bIsWide ? (InternalSettings::bUseChar16String ? 2 : 4) : 1;
+			const int32 EntryBytes = PoolLayout->FNameEntry.GetEntryByteSize
+			                              ? PoolLayout->FNameEntry.GetEntryByteSize(Header, NameLen, bIsWide)
+			                              : PoolLayout->FNameEntry.String + (NameLen * CharSize);
 
 			Idx += Utils::Memory::AlignUp(EntryBytes, PoolLayout->FNameEntry.Stride) / PoolLayout->FNameEntry.Stride;
 		}
@@ -588,6 +599,8 @@ bool Generator::InitOffsets(std::string& OutErrorString)
 		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "FField::Name: 0x{:X}\n", (uint32_t)MD7::Globals::GOffsets.FField.Name);
 		if (MD7::Globals::GOffsets.FField.EditorOnlyMetadata != -1)
 			MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "FField::EditorOnlyMetadata: 0x{:X}\n", (uint32_t)MD7::Globals::GOffsets.FField.EditorOnlyMetadata);
+		if (MD7::Globals::GOffsets.FField.Flags != -1)
+			MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "FField::Flags: 0x{:X}\n", (uint32_t)MD7::Globals::GOffsets.FField.Flags);
 
 		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "FFieldClass::Name: 0x{:X}\n", (uint32_t)MD7::Globals::GOffsets.FFieldClass.Name);
 		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "FFieldClass::CastFlags: 0x{:X}\n", (uint32_t)MD7::Globals::GOffsets.FFieldClass.CastFlags);
@@ -675,7 +688,9 @@ bool Generator::InitOffsets(std::string& OutErrorString)
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "==================\n");
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitOffsets: Initializing FInSKOffsets...\n");
 
+	OffsetFinder::CountCodeReferences = [](uintptr_t Address) -> size_t { return Analyzer.CountReferences(Address); };
 	MD7::Globals::GInSDKOffsets.Init();
+	OffsetFinder::CountCodeReferences = nullptr;
 
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitOffsets: Calling IProfile::OverrideInSKOffsets...\n");
 	MD7::Globals::GProfile->OverrideInSKOffsets(MD7::Globals::GInSDKOffsets);
@@ -697,6 +712,7 @@ bool Generator::InitOffsets(std::string& OutErrorString)
 	if (InternalSettings::bUseFProperty)
 		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "FieldPathProperty::SizeOf: 0x{:X}\n", (uint32_t)MD7::Globals::GInSDKOffsets.FieldPathProperty.SizeOf);
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "MulticastInlineDelegateProperty::SizeOf: 0x{:X}\n", (uint32_t)MD7::Globals::GInSDKOffsets.MulticastInlineDelegateProperty.SizeOf);
+	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "FUObjectItem::SerialNumber: 0x{:X}\n", (uint32_t)MD7::Globals::GInSDKOffsets.FUObjectItem.SerialNumber);
 
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "==================\n");
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitOffsets: Printing first 10 objects entries...\n");
@@ -719,6 +735,7 @@ bool Generator::InitInternalSettings(std::string& OutErrorString)
 
 	InternalSettings::InitObjectPtrPropertySettings();
 	InternalSettings::InitArrayDimSizeSettings();
+	InternalSettings::InitHashContainerSettings();
 
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "GameName: {}\n", InternalSettings::GameName);
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "GameVersion: {}\n", InternalSettings::GameVersion);
@@ -732,13 +749,13 @@ bool Generator::InitInternalSettings(std::string& OutErrorString)
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "bIsWeakObjectPtrWithoutTag: {}\n", InternalSettings::bIsWeakObjectPtrWithoutTag);
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "bUseFProperty: {}\n", InternalSettings::bUseFProperty);
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "bUseNamePool: {}\n", InternalSettings::bUseNamePool);
-	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "bIsObjectNameBeforeClass: {}\n", InternalSettings::bIsObjectNameBeforeClass);
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "bUseCasePreservingName: {}\n", InternalSettings::bUseCasePreservingName);
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "bUseOutlineNumberName: {}\n", InternalSettings::bUseOutlineNumberName);
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "bIsObjPtrInsteadOfFieldPathProperty: {}\n", InternalSettings::bIsObjPtrInsteadOfFieldPathProperty);
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "bUseMaskForFieldOwner: {}\n", InternalSettings::bUseMaskForFieldOwner);
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "bUseLargeWorldCoordinates: {}\n", InternalSettings::bUseLargeWorldCoordinates);
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "bUseUint8ArrayDim: {}\n", InternalSettings::bUseUint8ArrayDim);
+	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "bUseCompactHashContainers: {}\n", InternalSettings::bUseCompactHashContainers);
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "bUseChar16String: {}\n", InternalSettings::bUseChar16String);
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "bIsGObjectsPointer: {}\n", InternalSettings::bIsGObjectsPointer);
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "bIsGNamesPointer: {}\n", InternalSettings::bIsGNamesPointer);
