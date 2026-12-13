@@ -136,6 +136,9 @@ public:
 	/// @copydoc IMemory::IsTargetSuspended
 	bool IsTargetSuspended() const override { return bIsSuspended; }
 
+	/// @copydoc IMemory::IsTargetAlive
+	bool IsTargetAlive() const override;
+
 	/// @copydoc IMemory::GetProcessName
 	/// Returns ProcessRealName when set, else reads cmdline as usual.
 	std::string GetProcessName() const override;

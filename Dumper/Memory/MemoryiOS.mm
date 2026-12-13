@@ -55,6 +55,11 @@ void FMemoryiOS::SuspendTarget()
 	mach_port_deallocate(mach_task_self(), SelfThread);
 
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "Suspended {} game thread(s).\n", SuspendedThreads.size());
+
+	// While running, the game can map new memory (a name chunk it decompressed, say), which a stale
+	// region snapshot would report as unreadable.
+	if (!MemoryRegionsCache.empty())
+		RefreshMemory();
 }
 
 void FMemoryiOS::ResumeTarget()
@@ -181,6 +186,28 @@ size_t FMemoryiOS::ReadBytes(uintptr_t Address, void* Buffer, size_t Size) const
 
 		Current   += ChunkSize;
 		Remaining -= ChunkSize;
+		TotalRead += ChunkSize;
+	}
+
+	return TotalRead;
+}
+
+size_t FMemoryiOS::ReadVolatileBytes(uintptr_t Address, void* Buffer, size_t Size) const
+{
+	if (Address == 0 || Buffer == nullptr || Size == 0)
+		return 0;
+
+	const size_t PageSize = GetPageSize();
+	size_t TotalRead      = 0;
+
+	while (TotalRead < Size)
+	{
+		const uintptr_t Current = Address + TotalRead;
+		const size_t ChunkSize  = std::min(Size - TotalRead, PageSize - (Current & (PageSize - 1)));
+
+		if (KittyMemory::syscallMemRead(Current, static_cast<uint8_t*>(Buffer) + TotalRead, ChunkSize) != ChunkSize)
+			break;
+
 		TotalRead += ChunkSize;
 	}
 
@@ -328,11 +355,9 @@ uintptr_t FMemoryiOS::FindModuleSymbol(const std::string& ModuleName, const std:
 	{
 		uintptr_t Address = Module->first.findSymbol(SymbolName);
 
-		if (Address == 0 && SymbolName[0] != '_')
-		{
-			std::string PrefixedSymbolName = "_" + SymbolName;
-			return Module->first.findSymbol(PrefixedSymbolName);
-		}
+		// Mach-O prefixes every symbol with '_', a mangled "_ZN..." name included ("__ZN...").
+		if (Address == 0)
+			return Module->first.findSymbol("_" + SymbolName);
 
 		return Address;
 	}
@@ -368,11 +393,9 @@ uintptr_t FMemoryiOS::FindUnrealSymbol(const std::string& SymbolName) const
 	{
 		uintptr_t Address = CachedUnrealModule.first.findSymbol(SymbolName);
 
-		if (Address == 0 && SymbolName[0] != '_')
-		{
-			std::string PrefixedSymbolName = "_" + SymbolName;
-			return CachedUnrealModule.first.findSymbol(PrefixedSymbolName);
-		}
+		// Mach-O prefixes every symbol with '_', a mangled "_ZN..." name included ("__ZN...").
+		if (Address == 0)
+			return CachedUnrealModule.first.findSymbol("_" + SymbolName);
 
 		return Address;
 	}

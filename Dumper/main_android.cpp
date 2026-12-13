@@ -634,6 +634,16 @@ bool ChooseProcessFromMultiple(const std::vector<pid_t>& Pids, const std::string
 		bAnyRoleKnown |= Roles.back() != "unregistered";
 	}
 
+	// The process ActivityManager registered under the package name is the app itself, whatever its cmdline says.
+	if (std::count(Roles.begin(), Roles.end(), "main") == 1)
+	{
+		const size_t MainIndex = static_cast<size_t>(std::find(Roles.begin(), Roles.end(), "main") - Roles.begin());
+		OutPid                 = Pids[MainIndex];
+
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "ChooseProcessFromMultiple: Selected pid {}, the main process of {} instances.\n", OutPid, Pids.size());
+		return true;
+	}
+
 	std::stringstream LayoutStream;
 	LayoutStream << "\n"
 	             << COLOR_BOLD << COLOR_YELLOW << "┌── Multiple Instances Detected" << COLOR_RESET << "\n"

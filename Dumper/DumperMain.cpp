@@ -131,6 +131,13 @@ bool FDumperMain::Run(std::string& OutDumpZip, std::string& OutErrorString)
 
 	auto FinalizeAndReturn = [&](bool bSuccess) -> bool
 	{
+		// Reads from a dead process fail, so whatever step was running reports a misleading cause.
+		if (!bSuccess && MD7::Globals::GMemory && !MD7::Globals::GMemory->IsTargetAlive())
+		{
+			OutErrorString = fmt::format("The game process ({}) exited during the dump, so the failure above is a consequence of that. Keep the game in the foreground while dumping, the system kills background apps under memory pressure.", MD7::Globals::GMemory->GetProcessID());
+			MD7::Globals::GLogger.FmtWrite(ELogLevel::Error, "Run: {}\n", OutErrorString);
+		}
+
 		MD7::Globals::GLogger.CloseFileStream();
 
 		OnProgressCallback(fmt::format("Zipping dump folder with compression level {}, This could take few minutes...\n", MD7::Globals::GSettings.Generator.ZipCompressionLevel));
@@ -216,9 +223,6 @@ bool FDumperMain::Run(std::string& OutDumpZip, std::string& OutErrorString)
 		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "==================\n");
 	}
 
-	// UEAnalyzerKitty no longer needed
-	Generator::ReleaseAnalyzer();
-
 	OnProgressCallback("Initializing Settings...\n");
 	{
 		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "=== Settings ===\n");
@@ -238,6 +242,9 @@ bool FDumperMain::Run(std::string& OutDumpZip, std::string& OutErrorString)
 		}
 		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "==================\n");
 	}
+
+	// UEAnalyzerKitty no longer needed
+	Generator::ReleaseAnalyzer();
 
 	OnProgressCallback("Initializing Internal Settings...\n");
 	{

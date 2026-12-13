@@ -42,6 +42,10 @@ void FMemoryAndroid::SuspendTarget()
 
 	bIsSuspended = true;
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "Suspended process {}.\n", ProcessId);
+
+	// While running, the game can map new memory, which a stale region snapshot would report as unreadable.
+	if (!MemoryRegionsCache.empty())
+		RefreshMemory();
 }
 
 void FMemoryAndroid::ResumeTarget()
@@ -57,6 +61,32 @@ void FMemoryAndroid::ResumeTarget()
 
 	bIsSuspended = false;
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "Resumed process {}.\n", ProcessId);
+}
+
+bool FMemoryAndroid::IsTargetAlive() const
+{
+	if (ProcessId <= 0)
+		return false;
+
+	char StatPath[32];
+	std::snprintf(StatPath, sizeof(StatPath), "/proc/%d/stat", static_cast<int>(ProcessId));
+
+	FILE* Stat = std::fopen(StatPath, "r");
+	if (!Stat)
+		return false;
+
+	char Line[512] = {};
+	const bool bRead = std::fgets(Line, sizeof(Line), Stat) != nullptr;
+	std::fclose(Stat);
+
+	// The comm field may contain spaces or ')', so the state is the first field after the last ')'.
+	const char* CommEnd = bRead ? std::strrchr(Line, ')') : nullptr;
+	if (!CommEnd || CommEnd[1] != ' ')
+		return true;
+
+	// A killed process lingers as a zombie until reaped, and kill(pid, 0) still succeeds on it.
+	const char State = CommEnd[2];
+	return State != 'Z' && State != 'X';
 }
 
 int FMemoryAndroid::GetProcessID() const

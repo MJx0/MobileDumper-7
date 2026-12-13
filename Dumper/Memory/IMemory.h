@@ -424,6 +424,9 @@ public:
 	/// @brief Whether @ref SuspendTarget currently has the target suspended.
 	virtual bool IsTargetSuspended() const { return false; }
 
+	/// @brief Whether the target process still exists. Always true where the dumper runs inside it.
+	virtual bool IsTargetAlive() const { return true; }
+
 	/// @brief Process name at runtime, image path for a file backend.
 	virtual std::string GetProcessName() const = 0;
 
@@ -476,6 +479,21 @@ public:
 	 * @return n bytes were read successfully.
 	 */
 	virtual size_t ReadBytes(uintptr_t Address, void* Buffer, size_t Size) const = 0;
+
+	/**
+	 * @brief Reads memory the target can free at any moment, failing instead of faulting when it is gone.
+	 *
+	 * Slower than ReadBytes on backends whose ReadBytes copies directly, so reserved for such memory.
+	 *
+	 * @param Address Start address to read from.
+	 * @param Buffer Destination buffer.
+	 * @param Size Number of bytes to read.
+	 * @return Number of bytes read before the first unreadable page.
+	 */
+	virtual size_t ReadVolatileBytes(uintptr_t Address, void* Buffer, size_t Size) const
+	{
+		return ReadBytes(Address, Buffer, Size);
+	}
 
 	/**
 	 * @brief Writes a range of memory.

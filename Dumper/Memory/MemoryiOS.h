@@ -143,6 +143,9 @@ public:
 	/// @copydoc IMemory::ReadBytes
 	size_t ReadBytes(uintptr_t Address, void* Buffer, size_t Size) const override;
 
+	/// @copydoc IMemory::ReadVolatileBytes
+	size_t ReadVolatileBytes(uintptr_t Address, void* Buffer, size_t Size) const override;
+
 	/// @copydoc IMemory::WriteBytes
 	bool WriteBytes(uintptr_t Address, const void* Buffer, size_t Size) const override;
 
