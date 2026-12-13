@@ -92,7 +92,7 @@ private:
 class PackageInfoHandle
 {
 private:
-	const PackageInfo* Info;
+	const PackageInfo* Info = nullptr;
 
 public:
 	PackageInfoHandle() = default;

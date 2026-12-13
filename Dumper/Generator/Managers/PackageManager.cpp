@@ -318,6 +318,20 @@ void PackageManager::InitDependencies()
 				/* Add dependencies to ParamDependencies and add enums only to class dependencies (forwarddeclaration of enum classes defaults to int) */
 				PackageManagerUtils::SetPackageDependencies(Info.PackageDependencies.ParametersDependencies, ParamDependencies, FuncPackageIndex, true);
 				PackageManagerUtils::AddEnumPackageDependencies(Info.PackageDependencies.ClassesDependencies, ParamDependencies, FuncPackageIndex, true);
+
+				/* The method declarations name these structs too; inside a package-namespaced class an undeclared
+				   'struct X' would silently declare a different, incomplete X in that namespace. */
+				for (const int32 Dependency : ParamDependencies)
+				{
+					const UEObject DependencyObject = ObjectArray::GetByIndex(Dependency);
+
+					if (!DependencyObject.IsA(EClassCastFlags::ScriptStruct))
+						continue;
+
+					RequirementInfo& ReqInfo      = Info.PackageDependencies.ClassesDependencies[DependencyObject.GetPackageIndex()];
+					ReqInfo.PackageIdx            = DependencyObject.GetPackageIndex();
+					ReqInfo.bShouldIncludeStructs = true;
+				}
 			}
 		}
 		else if (bIsEnum)
@@ -657,7 +671,12 @@ void PackageManager::IterateSingleDependencyImplementation(SingleDependencyItera
 			IterateDependenciesImplementation(Params.NewParams, Params.CallbackForEachPackage, Params.OnFoundCycle, bCheckForCycle);
 		}
 
-		Params.VisitedNodes.erase(Params.CurrentIndex);
+		// Clear only this side: the package's other header may still be on the current path, and losing its mark hides cycles back into it.
+		IncludeData& Finished = Params.VisitedNodes[Params.CurrentIndex];
+		(Params.bIsStruct ? Finished.bIncludedStructs : Finished.bIncludedClasses) = false;
+
+		if (!Finished.bIncludedStructs && !Finished.bIncludedClasses)
+			Params.VisitedNodes.erase(Params.CurrentIndex);
 
 		// PERFORM ACTION
 		Params.CallbackForEachPackage(Params.NewParams, Params.OldParams, Params.bIsStruct);
