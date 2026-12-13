@@ -159,6 +159,16 @@ namespace Utils
 			return Str;
 		}
 
+		/// @brief Replaces every occurrence of @p From in @p Str with @p To.
+		inline void ReplaceAll(std::string& Str, std::string_view From, std::string_view To)
+		{
+			if (From.empty())
+				return;
+
+			for (size_t Pos = Str.find(From); Pos != std::string::npos; Pos = Str.find(From, Pos + To.size()))
+				Str.replace(Pos, From.size(), To);
+		}
+
 		/// @brief strlen/wcslen, chosen by CharType.
 		template <typename CharType>
 		inline int32_t StrlenHelper(const CharType* Str)
