@@ -26,6 +26,16 @@ namespace
 			return (Reg >= 0 && Reg <= 18) || Reg == 30;
 		}
 
+		bool MayTransferControl(const uint8_t* At, size_t Avail) const override
+		{
+			if (Avail < 4)
+				return true;
+
+			uint32_t Word = 0;
+			std::memcpy(&Word, At, 4);
+			return KittyArm64::mayTransferControl(Word);
+		}
+
 		bool DecodeLocalBytes(const uint8_t* At, size_t Avail, uint64_t Addr, NormalizedInsn& Out) const override
 		{
 			Out        = {};
@@ -46,6 +56,9 @@ namespace
 			const int Rd = Insn.rd;
 			const int Rn = Insn.rn;
 			const int Rt = Insn.rt;
+
+			// sf clear: a W-register data-processing form, truncating its result to 32 bits.
+			const bool b32 = (Word >> 31) == 0;
 
 			switch (Insn.type)
 			{
@@ -68,9 +81,10 @@ namespace
 				// already -1 for XZR/WZR, and MoveReg's Src<0 handling (every
 				// consumer) already treats that as "untracked" - the same net effect
 				// the old explicit check produced, for free.
-				Out.Kind = NormalizedInsn::EKind::MoveReg;
-				Out.Dest = Rd;
-				Out.Base = Insn.rm;
+				Out.Kind     = NormalizedInsn::EKind::MoveReg;
+				Out.Dest     = Rd;
+				Out.Base     = Insn.rm;
+				Out.b32BitOp = b32;
 				return true;
 
 			case EKittyInsnTypeArm64::ADR:
@@ -84,10 +98,11 @@ namespace
 				return true;
 
 			case EKittyInsnTypeArm64::ADD:
-				Out.Kind  = NormalizedInsn::EKind::AddImm;
-				Out.Dest  = Rd;
-				Out.Base  = Rn;
-				Out.Value = static_cast<uint64_t>(Insn.immediate);
+				Out.Kind     = NormalizedInsn::EKind::AddImm;
+				Out.Dest     = Rd;
+				Out.Base     = Rn;
+				Out.Value    = static_cast<uint64_t>(Insn.immediate);
+				Out.b32BitOp = b32;
 				return true;
 
 			case EKittyInsnTypeArm64::MOVZ:
@@ -108,6 +123,30 @@ namespace
 				Out.Dest = Rd;
 				return true;
 
+			case EKittyInsnTypeArm64::AND_IMM:
+				Out.Kind     = NormalizedInsn::EKind::AndImm;
+				Out.Dest     = Rd;
+				Out.Base     = Rn;
+				Out.Value    = static_cast<uint64_t>(Insn.immediate);
+				Out.b32BitOp = b32;
+				return true;
+
+			case EKittyInsnTypeArm64::ORR_REG:
+				Out.Kind     = NormalizedInsn::EKind::OrrReg;
+				Out.Dest     = Rd;
+				Out.Base     = Rn;
+				Out.Base2    = Insn.rm;
+				Out.b32BitOp = b32;
+				return true;
+
+			case EKittyInsnTypeArm64::LSL_IMM:
+				Out.Kind     = NormalizedInsn::EKind::ShiftLeftImm;
+				Out.Dest     = Rd;
+				Out.Base     = Rn;
+				Out.Value    = static_cast<uint64_t>(Insn.immediate);
+				Out.b32BitOp = b32;
+				return true;
+
 			case EKittyInsnTypeArm64::BL:
 				Out.Kind  = NormalizedInsn::EKind::Call;
 				Out.Value = Insn.target; // callee, for call-graph construction
@@ -118,12 +157,50 @@ namespace
 				Out.Value = Insn.target; // tail calls reach a callee this way too
 				return true;
 
+			case EKittyInsnTypeArm64::BR:
+				// An indirect jump: nothing falls through, and the target is the register's runtime value.
+				Out.Kind = NormalizedInsn::EKind::Branch;
+				Out.Base = Rn;
+				return true;
+
+			case EKittyInsnTypeArm64::BRK:
+				// A trap: nothing falls through.
+				Out.Kind = NormalizedInsn::EKind::Branch;
+				return true;
+
+			// Pairs and load-acquire: only what they overwrite is modelled, not the access itself.
+			case EKittyInsnTypeArm64::LDP:
+			case EKittyInsnTypeArm64::LDPW:
+			case EKittyInsnTypeArm64::LDPSW:
+				Out.Kind            = NormalizedInsn::EKind::Other;
+				Out.Dest            = Rt;
+				Out.Dest2           = Insn.rt2;
+				Out.Base            = Rn;
+				Out.bWritesBackBase = Insn.writeback;
+				return true;
+
+			case EKittyInsnTypeArm64::STP:
+			case EKittyInsnTypeArm64::STPW:
+				Out.Kind            = NormalizedInsn::EKind::Other;
+				Out.Base            = Rn;
+				Out.bWritesBackBase = Insn.writeback;
+				return true;
+
+			case EKittyInsnTypeArm64::LDARB:
+			case EKittyInsnTypeArm64::LDARH:
+			case EKittyInsnTypeArm64::LDARW:
+			case EKittyInsnTypeArm64::LDAR:
+				Out.Kind = NormalizedInsn::EKind::Other;
+				Out.Dest = Rt;
+				return true;
+
 			case EKittyInsnTypeArm64::B_COND:
 			case EKittyInsnTypeArm64::CBZ:
 			case EKittyInsnTypeArm64::CBNZ:
 			case EKittyInsnTypeArm64::TBZ:
 			case EKittyInsnTypeArm64::TBNZ:
-				Out.Kind = NormalizedInsn::EKind::Branch;
+				Out.Kind         = NormalizedInsn::EKind::Branch;
+				Out.bConditional = true;
 				return true;
 
 			default:

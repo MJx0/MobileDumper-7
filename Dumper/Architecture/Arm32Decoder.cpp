@@ -11,6 +11,8 @@
 namespace
 {
 
+	constexpr uint32_t kCondAlways = 0xE;
+
 	class Arm32Decoder final : public IArchDecoder
 	{
 	public:
@@ -31,6 +33,18 @@ namespace
 			return (Reg >= 0 && Reg <= 3) || Reg == 12 || Reg == 14;
 		}
 
+		int ProgramCounterRegister() const override { return 15; }
+
+		bool MayTransferControl(const uint8_t* At, size_t Avail) const override
+		{
+			if (Avail < 4)
+				return true;
+
+			uint32_t Word = 0;
+			std::memcpy(&Word, At, 4);
+			return KittyArm32::mayTransferControl(Word);
+		}
+
 		bool DecodeLocalBytes(const uint8_t* At, size_t Avail, uint64_t Addr, NormalizedInsn& Out) const override
 		{
 			Out        = {};
@@ -44,6 +58,9 @@ namespace
 			// This runs tens of millions of times per image and reads only register
 			// indices - nothing here ever names an operand, so it costs nothing that
 			// a "fast" alternative could have skipped.
+			// Conditions below AL may skip the instruction; 0xF is unconditional.
+			Out.bConditional = (Word >> 28) < kCondAlways;
+
 			const KittyInsnArm32 Insn = KittyArm32::decodeInsn(Word, static_cast<uint32_t>(Addr));
 			if (!Insn.isValid())
 				return false;
@@ -67,8 +84,9 @@ namespace
 				// with Rm as the base and the biased PC as the addend, which keeps
 				// r15 out of the register tracker entirely. The subtracting form goes
 				// the other way and is not an addition, so it only invalidates Rd.
+				// A shifted Rm is not Rm's value either.
 				Out.Dest = Rd;
-				if (Insn.subtractsOffset)
+				if (Insn.subtractsOffset || Insn.shiftedOperand)
 				{
 					Out.Kind = NormalizedInsn::EKind::Other;
 					return true;
@@ -105,12 +123,44 @@ namespace
 				Out.Dest = Rd;
 				return true;
 
+			case EKittyInsnTypeArm32::LSL_IMM:
+				Out.Kind  = NormalizedInsn::EKind::ShiftLeftImm;
+				Out.Dest  = Rd;
+				Out.Base  = Insn.rt;
+				Out.Value = static_cast<uint32_t>(Insn.immediate);
+				return true;
+
+			case EKittyInsnTypeArm32::AND_IMM:
+				// Widened through uint32_t: a top-bit-set mask is negative in the signed field.
+				Out.Kind  = NormalizedInsn::EKind::AndImm;
+				Out.Dest  = Rd;
+				Out.Base  = Rn;
+				Out.Value = static_cast<uint32_t>(Insn.immediate);
+				return true;
+
+			case EKittyInsnTypeArm32::ORR_REG:
+				Out.Kind  = NormalizedInsn::EKind::OrrReg;
+				Out.Dest  = Rd;
+				Out.Base  = Rn;
+				Out.Base2 = Insn.rt;
+				return true;
+
 			case EKittyInsnTypeArm32::ADD:
 				Out.Dest = Rd;
-				// Rd = Rn + Rm is a three-register operation, and NormalizedInsn only
-				// models Dest = f(Base); invalidate rather than fabricate a value.
 				if (Insn.registerForm)
 				{
+					// `ADD Rd,Rn,PC` is ADR_REG with the operands swapped, the form a linker's
+					// long-branch veneer uses. With PC as Rm the biased PC is the addend.
+					if (Insn.rt == ProgramCounterRegister() && !Insn.shiftedOperand)
+					{
+						Out.Kind  = NormalizedInsn::EKind::AddImm;
+						Out.Base  = Rn;
+						Out.Value = static_cast<uint64_t>(Insn.address) + KittyArm32::kPcBias;
+						return true;
+					}
+
+					// Rd = Rn + Rm is a three-register operation, and NormalizedInsn only
+					// models Dest = f(Base); invalidate rather than fabricate a value.
 					Out.Kind = NormalizedInsn::EKind::Other;
 					return true;
 				}
@@ -166,9 +216,13 @@ namespace
 				// any other register is an indirect jump, not necessarily a return -
 				// conservatively not treated as one, since a wrong Return truncates a
 				// function boundary.
-				Out.Kind = (Insn.rn == KittyArm32::kLinkRegister)
-				               ? NormalizedInsn::EKind::Return
-				               : NormalizedInsn::EKind::Branch;
+				if (Insn.rn == KittyArm32::kLinkRegister)
+				{
+					Out.Kind = NormalizedInsn::EKind::Return;
+					return true;
+				}
+				Out.Kind = NormalizedInsn::EKind::Branch;
+				Out.Base = Insn.rn;
 				return true;
 
 			case EKittyInsnTypeArm32::PUSH_SP:
@@ -179,6 +233,10 @@ namespace
 				// Only produced when the register list includes PC, so this is a
 				// return rather than a mid-function restore.
 				Out.Kind = NormalizedInsn::EKind::Return;
+
+				// The list may also reload R0, the return register.
+				if (Insn.word & 1)
+					Out.Dest = 0;
 				return true;
 
 			case EKittyInsnTypeArm32::MOVW:
@@ -204,15 +262,34 @@ namespace
 			default:
 				if (KittyArm32::isLoad(Insn.type) || KittyArm32::isStore(Insn.type))
 				{
-					Out.Kind = KittyArm32::isLoad(Insn.type) ? NormalizedInsn::EKind::Load
-					                                         : NormalizedInsn::EKind::Store;
+					const bool bLoad = KittyArm32::isLoad(Insn.type);
+
+					// A pre-indexed register offset accesses Rn+Rm, a runtime address, so no base is
+					// reported (as on AArch64). With write-back it also moves Rn, and then only what it
+					// overwrites is reported.
+					if (Insn.registerOffset && !Insn.postIndexed)
+					{
+						if (Insn.writeback)
+						{
+							Out.Kind  = NormalizedInsn::EKind::Other;
+							Out.Dest  = bLoad ? Rd : -1;
+							Out.Dest2 = Rn;
+							return true;
+						}
+
+						Out.Kind        = bLoad ? NormalizedInsn::EKind::Load : NormalizedInsn::EKind::Store;
+						Out.Dest        = Rd;
+						Out.AccessWidth = KittyArm32::loadStoreWidth(Insn.type);
+						return true;
+					}
+
+					Out.Kind = bLoad ? NormalizedInsn::EKind::Load : NormalizedInsn::EKind::Store;
 					Out.Dest = Rd;
-					// A register offset is a runtime value, and a post-indexed access
-					// happens at [Rn] with its immediate applied afterwards. Neither
-					// contributes an offset the tracker can use, and treating either as
-					// one places the access at an address the program never forms.
+					// A post-indexed access happens at [Rn], its immediate or register
+					// applied afterwards; treating that as an offset places the access at
+					// an address the program never forms.
 					Out.Base            = Rn;
-					Out.Offset          = (Insn.registerOffset || Insn.postIndexed) ? 0 : Insn.immediate;
+					Out.Offset          = Insn.postIndexed ? 0 : Insn.immediate;
 					Out.AccessWidth     = KittyArm32::loadStoreWidth(Insn.type);
 					Out.bWritesBackBase = Insn.writeback;
 					return true;
