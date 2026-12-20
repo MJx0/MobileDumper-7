@@ -309,9 +309,10 @@ FScanRange FInGenOffsets::GetScanRange(EScanClass Class) const
 	const int32 UStructEnd          = std::max({UFieldEnd, EndOf(UStruct.SuperStruct, PtrSize), EndOf(UStruct.Children, PtrSize), EndOf(UStruct.ChildProperties, PtrSize),
 	                                            EndOf(UStruct.Size, sizeof(int32)), EndOf(UStruct.MinAlignment, sizeof(int16)), EndOf(UStruct.StructBaseChain, StructBaseChainSize)});
 
-	// Owner counts as one pointer, the smallest FFieldVariant.
-	const int32 FFieldEnd = std::max({EndOf(FField.Vft, PtrSize), EndOf(FField.Class, PtrSize), EndOf(FField.Owner, PtrSize), EndOf(FField.Next, PtrSize),
-	                                  EndOf(FField.Name, FName.SizeOf), EndOf(FField.EditorOnlyMetadata, PtrSize)});
+	// FFieldVariant is a tagged pointer since UE 5.1.1, a pointer and a bool before; Init_FField_Owner sets which along with the offset.
+	const int32 FieldOwnerSize = InternalSettings::bUseMaskForFieldOwner ? PtrSize : 2 * PtrSize;
+	const int32 FFieldEnd      = std::max({EndOf(FField.Vft, PtrSize), EndOf(FField.Class, PtrSize), EndOf(FField.Owner, FieldOwnerSize), EndOf(FField.Next, PtrSize),
+	                                       EndOf(FField.Name, FName.SizeOf), EndOf(FField.EditorOnlyMetadata, PtrSize)});
 
 	const int32 PropertyBaseEnd = InternalSettings::bUseFProperty ? FFieldEnd : UFieldEnd;
 	const int32 PropertyEnd     = std::max({PropertyBaseEnd, EndOf(Property.ElementSize, sizeof(int32)), EndOf(Property.ArrayDim, InternalSettings::bUseUint8ArrayDim ? sizeof(uint8) : sizeof(int32)),
@@ -343,7 +344,12 @@ FScanRange FInGenOffsets::GetScanRange(EScanClass Class) const
 	}
 
 	const FScanRange Default = ScanRanges::Default(Class);
-	FScanRange Range         = {std::max(Default.Min, BaseEnd), Default.Max};
+
+	// An FProperty is not a UObject: after a 4-byte FName its own members start below a UObject's size.
+	const bool bStartsAfterFField = InternalSettings::bUseFProperty && FField.Name != OffsetFinder::OffsetNotFound &&
+	                                (Class == EScanClass::Property || Class == EScanClass::PropertySubclass);
+
+	FScanRange Range = {bStartsAfterFField ? BaseEnd : std::max(Default.Min, BaseEnd), Default.Max};
 
 	// Once sizes can be read, a class's own members lie between its super's size and its own.
 	// FindClassFast reads names (UObject.Name) and checks IsA (UObject.Class, UClass.CastFlags);
