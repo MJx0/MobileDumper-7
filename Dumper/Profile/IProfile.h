@@ -454,6 +454,15 @@ public:
 	{
 		return false;
 	}
+
+	/**
+	 * @brief Whether the dump must run with the target's threads suspended, even where the user did not ask for it.
+	 * For a game that frees or rewrites memory the dumper reads, such as name chunks it decompresses on demand.
+	 */
+	inline virtual bool ForceSuspendTarget() const
+	{
+		return false;
+	}
 };
 
 namespace MD7::Globals

@@ -153,6 +153,7 @@ UECustomProfiles.push_back(std::make_shared<MyGameProfile>());
 | `GetObjectByIndex(...)` / `GetNameEntryByIndex(...)` / `GetNameEntryString(...)` | The game stores its objects or names in a different structure than the standard layout options can describe |
 | `ResolveNumberedNameRedirect(...)` | FNAME_OUTLINE_NUMBER games whose redirect record isn't a plain int32 index + int32 number |
 | `DisableWideNameEntry()` | Wide name entries should be skipped entirely |
+| `ForceSuspendTarget()` | The dump must run with the game's threads suspended, even without `-s` or the iOS toggle, for memory the game frees or rewrites while it is read. The executable stops the process; the injected Android library and the iOS tweak park every game thread except their own and the main thread |
 
 ### Decryption hooks
 

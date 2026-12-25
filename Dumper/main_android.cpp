@@ -162,7 +162,7 @@ DumpLabel:
 	try
 	{
 		std::optional<FProcessSuspension> Suspension;
-		if (bSuspend && GamePid != getpid())
+		if (bSuspend || MD7::Globals::GProfile->ForceSuspendTarget())
 			Suspension.emplace(GamePid);
 
 		const bool bRemoteMapsReadable = !KittyMemoryEx::getAllMaps(GamePid).empty();

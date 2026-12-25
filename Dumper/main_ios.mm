@@ -410,7 +410,7 @@ DumpLabel:
 	try
 	{
 		std::optional<FThreadSuspension> Suspension;
-		if (bSuspend)
+		if (bSuspend || MD7::Globals::GProfile->ForceSuspendTarget())
 			Suspension.emplace();
 
 		if (FDumperMain::Init(OutErr))
