@@ -137,6 +137,10 @@ namespace Utils
 						break;
 					}
 
+					// Shared storage on Android ignores chmod, so scripts would otherwise unpack without their exec bit.
+					if (Entry.path().extension() == ".sh")
+						zip_entry_set_unix_mode(Archive, 0755);
+
 					zip_entry_close(Archive);
 				}
 			}

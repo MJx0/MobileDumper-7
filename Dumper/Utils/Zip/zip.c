@@ -2361,6 +2361,20 @@ int zip_entry_fwrite(struct zip_t *zip, const char *filename) {
 }
 #endif /* MINIZ_NO_STDIO */
 
+int zip_entry_set_unix_mode(struct zip_t *zip, unsigned int mode) {
+  if (!zip) {
+    // zip_t handler is not initialized
+    return ZIP_ENOINIT;
+  }
+
+  /* Keeps the entry's file type and DOS directory flag, replaces its permission bits. */
+  const mz_uint32 kept = zip->entry.external_attr &
+                         (((mz_uint32)UNX_IFMT << 16) | MZ_ZIP_DOS_DIR_ATTRIBUTE_BITFLAG);
+  zip->entry.external_attr =
+      kept | ((mz_uint32)(mode & 07777) << 16) | !(mode & 0200);
+  return 0;
+}
+
 #endif /* ZIP_ENABLE_DEFLATE */
 
 #if ZIP_ENABLE_INFLATE

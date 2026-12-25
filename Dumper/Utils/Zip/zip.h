@@ -411,6 +411,19 @@ extern ZIP_EXPORT int zip_entry_write(struct zip_t *zip, const void *buf,
  */
 extern ZIP_EXPORT int zip_entry_fwrite(struct zip_t *zip, const char *filename);
 
+/**
+ * Replaces the Unix permission bits of the current zip entry. Call it after
+ * zip_entry_write or zip_entry_fwrite, which set them, and before
+ * zip_entry_close.
+ *
+ * @param zip zip archive handler.
+ * @param mode permission bits, e.g. 0755.
+ *
+ * @return the return code - 0 on success, negative number (< 0) on error.
+ */
+extern ZIP_EXPORT int zip_entry_set_unix_mode(struct zip_t *zip,
+                                              unsigned int mode);
+
 #endif /* ZIP_ENABLE_DEFLATE */
 
 #if ZIP_ENABLE_INFLATE
