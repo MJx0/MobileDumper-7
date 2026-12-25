@@ -1362,7 +1362,7 @@ bool FInGenOffsets::Init_FFieldClass_Name()
 
 			for (const uintptr_t& Entry : Classes)
 			{
-				const int32 CmpIdx = MD7::Globals::GMemory->Read<int32>(Entry + Off);
+				const int32 CmpIdx = ::FName(reinterpret_cast<const void*>(Entry + Off)).GetCompIdx();
 				if (CmpIdx <= 0)
 					break;
 
