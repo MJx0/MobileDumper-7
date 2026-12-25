@@ -43,7 +43,7 @@ Install on a jailbroken device, launch a UE game, then tap the floating button t
 Inject the built `.dylib` into a UE game's `.ipa`, launch then tap the floating button that appears to configure and run a dump.
 
 **Android - Library (`.so`):**  
-Load into the target process, The dump runs automatically after 60 seconds once it's loaded, check logcat "MobileDumper-7" for logs.
+Load into the target process. The dump runs automatically 60 seconds after it's loaded (`kINTERNAL_DUMP_DELAY_SEC` in `Dumper/main_android.cpp`); check logcat "MobileDumper-7" for logs. It starts from `JNI_OnLoad`; for a loader that doesn't call it, set `kINTERNAL_DUMP_USE_JNI_ONLOAD` to `false` to start it from a library constructor instead.
 
 **Android - Standalone executable:**  
 If a required argument is missing, MobileDumper-7 will ask user input for it.

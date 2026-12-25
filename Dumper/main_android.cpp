@@ -33,6 +33,18 @@
 #include "Utils/Utils.h"
 #include "Utils/Logger.h"
 
+#ifndef DUMPER_BUILD_EXECUTABLE
+// Seconds to wait after the library loads before dumping
+// The game must finish starting up and fill GObjects and GNames first
+#define kINTERNAL_DUMP_DELAY_SEC 60
+
+// true starts the dump from JNI_OnLoad
+// false starts the dump from a constructor
+// JNI_OnLoad only runs when the loader calls it (System.loadLibrary, or an injector that does)
+// Constructor runs on any dlopen.
+#define kINTERNAL_DUMP_USE_JNI_ONLOAD true
+#endif
+
 #ifdef DUMPER_BUILD_EXECUTABLE
 #include "Utils/argsparse/argsparse.hpp"
 #define COLOR_RESET  "\033[0m"
@@ -266,14 +278,13 @@ DumpLabel:
 
 #ifndef DUMPER_BUILD_EXECUTABLE
 
-#if 1
-__attribute__((constructor)) static void OnLibraryLoad()
+#if !kINTERNAL_DUMP_USE_JNI_ONLOAD
+__attribute__((constructor)) static void LibraryCtor()
 {
 	std::thread([]()
 	{
-		int SleepSec = 60;
-		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "Starting after {} seconds.\n", SleepSec);
-		sleep(SleepSec);
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "Starting after {} seconds.\n", kINTERNAL_DUMP_DELAY_SEC);
+		sleep(kINTERNAL_DUMP_DELAY_SEC);
 
 		bool bDumpLib = false;
 		RunDump(getpid(), getprogname(), EK_MEM_OP_SYSCALL, nullptr, bDumpLib, false);
@@ -284,9 +295,8 @@ extern "C" jint JNIEXPORT JNI_OnLoad(JavaVM*, void*)
 {
 	std::thread([]()
 	{
-		int SleepSec = 60;
-		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "Starting after {} seconds.\n", SleepSec);
-		sleep(SleepSec);
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "Starting after {} seconds.\n", kINTERNAL_DUMP_DELAY_SEC);
+		sleep(kINTERNAL_DUMP_DELAY_SEC);
 
 		bool bDumpLib = false;
 		RunDump(getpid(), getprogname(), EK_MEM_OP_SYSCALL, nullptr, bDumpLib, false);
