@@ -3430,7 +3430,7 @@ endif()
 # Asks whether to compile the full SDK or only the core sources the TestSuit calls into; every
 # layout assertion is checked either way. MD7_SDK_BUILD=core|full answers it when another script calls this.
 #
-# Needs ANDROID_NDK_HOME (or ANDROID_NDK_ROOT), cmake 3.22+.
+# Needs ANDROID_NDK_HOME (or ANDROID_NDK_ROOT, ANDROID_NDK), cmake 3.22+.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
@@ -3483,7 +3483,7 @@ if [[ "$BUILD_TYPE" == "debug" ]]; then CMAKE_BUILD_TYPE="Debug"; else CMAKE_BUI
 
 BUILD_DIR="$HERE/build/android/$BUILD_TYPE"
 
-NDK="${{ANDROID_NDK_HOME:-${{ANDROID_NDK_ROOT:-}}}}"
+NDK="${{ANDROID_NDK_HOME:-${{ANDROID_NDK_ROOT:-${{ANDROID_NDK:-}}}}}}"
 
 if [[ -z "$NDK" || ! -d "$NDK" ]]; then
 	err "Set ANDROID_NDK_HOME to your NDK path"
@@ -3565,6 +3565,8 @@ IF /I "%~1"=="--build" (
 	SHIFT /1
 	GOTO :parse_args
 )
+IF /I "%~1"=="-h" ( echo Usage: %~nx0 [--build debug^|release] & EXIT /B 0 )
+IF /I "%~1"=="--help" ( echo Usage: %~nx0 [--build debug^|release] & EXIT /B 0 )
 CALL :err "Unknown option: %~1"
 EXIT /B 1
 :end_parse
@@ -3582,11 +3584,12 @@ IF /I "%BUILD_TYPE%"=="debug" (
 ) ELSE IF /I "%BUILD_TYPE%"=="release" (
 	SET "CMAKE_BUILD_TYPE=Release"
 ) ELSE (
-	CALL :err "Invalid --build '%BUILD_TYPE%'"
+	CALL :err "Invalid --build '%BUILD_TYPE%' (must be debug or release)"
 	EXIT /B 1
 )
 
 SET "NDK=%ANDROID_NDK_HOME%"
+IF "%NDK%"=="" SET "NDK=%ANDROID_NDK_ROOT%"
 IF "%NDK%"=="" SET "NDK=%ANDROID_NDK%"
 IF "%NDK%"=="" (
 	CALL :err "Set ANDROID_NDK_HOME to your NDK path"
@@ -3986,9 +3989,18 @@ IF "%~1"=="" GOTO :end_parse
 IF /I "%~1"=="--build" ( SET "BUILD_TYPE=%~2" & SHIFT /1 & SHIFT /1 & GOTO :parse_args )
 IF /I "%~1"=="-y" ( SET "AUTO_YES=1" & SHIFT /1 & GOTO :parse_args )
 IF /I "%~1"=="--yes" ( SET "AUTO_YES=1" & SHIFT /1 & GOTO :parse_args )
+IF /I "%~1"=="-h" ( CALL :usage & EXIT /B 0 )
+IF /I "%~1"=="--help" ( CALL :usage & EXIT /B 0 )
 CALL :err "Unknown option: %~1"
+echo.
+CALL :usage
 EXIT /B 1
 :end_parse
+
+IF NOT "%BUILD_TYPE%"=="" IF /I NOT "%BUILD_TYPE%"=="debug" IF /I NOT "%BUILD_TYPE%"=="release" (
+	CALL :err "Invalid --build '%BUILD_TYPE%' (must be debug or release)"
+	EXIT /B 1
+)
 
 SET "_CONFIGS=debug release"
 IF NOT "%BUILD_TYPE%"=="" SET "_CONFIGS=%BUILD_TYPE%"
@@ -4029,8 +4041,19 @@ FOR %%C IN (%_CONFIGS%) DO (
 	)
 )
 
+:: Deepest first, so parents emptied by the removals above go too; rd without /s leaves non-empty ones.
+FOR /F "delims=" %%D IN ('dir /S /B /AD "%HERE%\build" 2^>NUL ^| sort /R') DO rd "%%D" 2>NUL
+rd "%HERE%\build" 2>NUL
+
 CALL :ok "Clean complete (!_REMOVED! removed)."
 EXIT /B 0
+
+:usage
+echo Usage: %~nx0 [--build debug^|release] [-y^|--yes]
+echo.
+echo Omit --build to remove both configurations.
+echo Without -y, everything that would be removed is listed first and you're asked to confirm.
+GOTO :EOF
 
 :section
 echo.
