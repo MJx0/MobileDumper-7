@@ -143,7 +143,7 @@ build_ios_theos() {
     fi
     info "\$THEOS = ${THEOS}"
 
-    # Theos/Makefile sets THEOS_PACKAGE_SCHEME with ?= (default: roothide).
+    # Theos/Makefile sets THEOS_PACKAGE_SCHEME with ?= (default: rootless).
     # Command-line assignments always override ?=, so passing --scheme here
     # takes effect; omitting it lets the Makefile default apply.
     local scheme_args=()

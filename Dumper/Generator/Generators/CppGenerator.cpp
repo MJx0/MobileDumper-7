@@ -3671,10 +3671,11 @@ GOTO :ask_sdk
 		BuildSh << R"BUILDSH(#!/usr/bin/env bash
 # Builds the TestSuit validation library for the SDK next to this script.
 #
-#   ./build.sh [--build debug|release] [--target dylib|theos]
+#   ./build.sh [--build debug|release] [--target dylib|theos] [--scheme rootless|rootful|roothide]
 #
 # Asks whether to compile the full SDK or only the core sources the TestSuit calls into; every
 # layout assertion is checked either way. MD7_SDK_BUILD=core|full answers it when another script calls this.
+# The theos target also asks for the Theos packaging scheme unless --scheme gives it.
 #
 # dylib needs Xcode command-line tools, cmake 3.22+. theos needs $THEOS set.
 set -euo pipefail
@@ -3706,13 +3707,15 @@ confirm() {
 
 BUILD_TYPE="release"
 TARGET=""
+SCHEME=""
 
 while [[ $# -gt 0 ]]; do
 	case "$1" in
 		--build)  BUILD_TYPE="$2"; shift 2 ;;
 		--target) TARGET="$2"; shift 2 ;;
+		--scheme) SCHEME="$2"; shift 2 ;;
 		-h|--help)
-			echo "Usage: $(basename "$0") [--build debug|release] [--target dylib|theos]"
+			echo "Usage: $(basename "$0") [--build debug|release] [--target dylib|theos] [--scheme rootless|rootful|roothide]"
 			exit 0 ;;
 		*) err "Unknown option: $1"; exit 1 ;;
 	esac
@@ -3739,6 +3742,32 @@ else
 		*) err "Invalid --target '$TARGET' (must be dylib or theos)"; exit 1 ;;
 	esac
 fi
+
+if [[ -n "$SCHEME" && "$TARGET" != "theos" ]]; then
+	err "--scheme is only valid with --target theos"
+	exit 1
+fi
+
+if [[ "$TARGET" == "theos" && -z "$SCHEME" ]]; then
+	section "Packaging scheme"
+	info "1) rootless"
+	info "2) rootful"
+	info "3) roothide"
+	read -rp "  Select scheme [1-3]: " scheme_choice
+	case "$scheme_choice" in
+		1) SCHEME="rootless" ;;
+		2) SCHEME="rootful" ;;
+		3) SCHEME="roothide" ;;
+		*) err "Invalid selection"; exit 1 ;;
+	esac
+fi
+
+# Theos has no "rootful" scheme module: its traditional layout is the empty scheme.
+case "$SCHEME" in
+	""|rootless|roothide) MAKE_SCHEME="$SCHEME" ;;
+	rootful) MAKE_SCHEME="" ;;
+	*) err "Invalid --scheme '$SCHEME' (must be rootless, rootful or roothide)"; exit 1 ;;
+esac
 
 # A full SDK can take many minutes to compile; core still compiles every layout assertion.
 SDK_BUILD="${MD7_SDK_BUILD:-}"
@@ -3780,11 +3809,11 @@ if [[ -z "${THEOS:-}" ]]; then
 	exit 1
 fi
 
-section "Theos tweak ($SDK_BUILD SDK)"
+section "Theos tweak ($SCHEME, $SDK_BUILD SDK)"
 if [[ "$BUILD_TYPE" == "debug" ]]; then
-	(cd "$HERE" && make package DEBUG=1 MD7_SDK_BUILD="$SDK_BUILD")
+	(cd "$HERE" && make package DEBUG=1 MD7_SDK_BUILD="$SDK_BUILD" THEOS_PACKAGE_SCHEME="$MAKE_SCHEME")
 else
-	(cd "$HERE" && make package FINALPACKAGE=1 MD7_SDK_BUILD="$SDK_BUILD")
+	(cd "$HERE" && make package FINALPACKAGE=1 MD7_SDK_BUILD="$SDK_BUILD" THEOS_PACKAGE_SCHEME="$MAKE_SCHEME")
 fi
 
 DEB=$(ls -t "$HERE/packages/"*.deb 2>/dev/null | head -1)
@@ -3821,9 +3850,9 @@ fi
 # invocation, so install is chained after package again here rather than reusing the build above.
 info "Installing..."
 if [[ "$BUILD_TYPE" == "debug" ]]; then
-	(cd "$HERE" && THEOS_DEVICE_IP="$device_ip" THEOS_DEVICE_PORT="$device_port" make package install DEBUG=1 MD7_SDK_BUILD="$SDK_BUILD")
+	(cd "$HERE" && THEOS_DEVICE_IP="$device_ip" THEOS_DEVICE_PORT="$device_port" make package install DEBUG=1 MD7_SDK_BUILD="$SDK_BUILD" THEOS_PACKAGE_SCHEME="$MAKE_SCHEME")
 else
-	(cd "$HERE" && THEOS_DEVICE_IP="$device_ip" THEOS_DEVICE_PORT="$device_port" make package install FINALPACKAGE=1 MD7_SDK_BUILD="$SDK_BUILD")
+	(cd "$HERE" && THEOS_DEVICE_IP="$device_ip" THEOS_DEVICE_PORT="$device_port" make package install FINALPACKAGE=1 MD7_SDK_BUILD="$SDK_BUILD" THEOS_PACKAGE_SCHEME="$MAKE_SCHEME")
 fi
 
 ok "Installed onto $device_ip:$device_port"
@@ -4669,7 +4698,7 @@ include $(THEOS_MAKE_PATH)/tweak.mk
 		TheosControl << fmt::format(R"THEOSCTRL(Package: io.mobile.dumper7.testsuit
 Name: MD7TestSuit
 Version: 1.0.0
-Architecture: iphoneos-arm64
+Architecture: iphoneos-arm
 Description: Generated SDK validation suite for {0}
 Maintainer: MobileDumper-7
 Author: MobileDumper-7

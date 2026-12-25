@@ -285,6 +285,10 @@ deploy_theos() {
 		*) err "Invalid selection"; exit 1 ;;
 	esac
 
+	# Theos has no "rootful" scheme module: its traditional layout is the empty scheme.
+	local make_scheme="$scheme"
+	[[ "$scheme" == "rootful" ]] && make_scheme=""
+
 	section "Device"
 	read -rp "  Device IP to install onto (THEOS_DEVICE_IP): " device_ip
 
@@ -319,7 +323,7 @@ deploy_theos() {
 	# "install" alone fails: Theos's internal-install-check requires a package built in the
 	# *same* invocation (it reads a last-built-package marker that only package:: refreshes),
 	# so install has to be chained after package, not run as its own separate `make` call.
-	(cd "$HERE/Theos" && THEOS_DEVICE_IP="$device_ip" THEOS_DEVICE_PORT="$device_port" THEOS_PACKAGE_SCHEME="$scheme" make package install)
+	(cd "$HERE/Theos" && THEOS_DEVICE_IP="$device_ip" THEOS_DEVICE_PORT="$device_port" THEOS_PACKAGE_SCHEME="$make_scheme" make package install)
 
 	ok "Installed onto $device_ip:$device_port"
 }
