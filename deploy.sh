@@ -296,7 +296,10 @@ deploy_theos() {
 	device_port="${device_port:-22}"
 
 	info "Checking $device_ip:$device_port is reachable..."
-	if command -v nc >/dev/null 2>&1 && ! nc -z -w 3 "$device_ip" "$device_port" 2>/dev/null; then
+	# macOS nc takes the connect timeout from -G (-w alone waits ~75s); elsewhere -G means something else.
+	local nc_timeout=(-w 3)
+	[[ "$(uname -s)" == "Darwin" ]] && nc_timeout=(-G 3 -w 3)
+	if command -v nc >/dev/null 2>&1 && ! nc -z "${nc_timeout[@]}" "$device_ip" "$device_port" 2>/dev/null; then
 		warn "Couldn't reach $device_ip:$device_port - check the device is on the same network,"
 		warn "unlocked, and that SSH (OpenSSH via Sileo/Zebra) is actually running on it."
 		confirm "Try the install anyway?" N || exit 1

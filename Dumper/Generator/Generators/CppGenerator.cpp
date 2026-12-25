@@ -3800,7 +3800,10 @@ read -rp "  SSH port [22]: " device_port
 device_port="${device_port:-22}"
 
 info "Checking $device_ip:$device_port is reachable..."
-if command -v nc >/dev/null 2>&1 && ! nc -z -w 3 "$device_ip" "$device_port" 2>/dev/null; then
+# macOS nc takes the connect timeout from -G (-w alone waits ~75s); elsewhere -G means something else.
+NC_TIMEOUT=(-w 3)
+[[ "$(uname -s)" == "Darwin" ]] && NC_TIMEOUT=(-G 3 -w 3)
+if command -v nc >/dev/null 2>&1 && ! nc -z "${NC_TIMEOUT[@]}" "$device_ip" "$device_port" 2>/dev/null; then
 	warn "Couldn't reach $device_ip:$device_port"
 	confirm "Try anyway?" N || exit 1
 fi
