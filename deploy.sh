@@ -2,7 +2,7 @@
 #
 # Android (ADB):
 # Builds, pushes and executes the dumper executable to dump a live game
-# On success, it pulls dump to Tests/Android/<package>/
+# Pulls the dump to Tests/Android/<package>/, or <package>-failed/ when the dump failed
 #
 # iOS (Theos):
 # Builds and installs the dumper tweak onto a jailbroken device over Theos.
@@ -185,10 +185,12 @@ deploy_android() {
 	info "Running the dumper - answer its prompts below:"
 	echo
 
+	# A failed dump exits non-zero but still zips its log, so it must not stop the pull.
+	local dump_status=0
 	if [[ "$root_mode" == "direct" ]]; then
-		adb shell -t "$dump_command" | tee "$log_file"
+		adb shell -t "$dump_command" | tee "$log_file" || dump_status=$?
 	else
-		adb shell -t "su -c '${dump_command}'" | tee "$log_file"
+		adb shell -t "su -c '${dump_command}'" | tee "$log_file" || dump_status=$?
 	fi
 
 	# Not anchored to column 0: the dumper's own log lines are prefixed with a color escape code.
@@ -223,7 +225,11 @@ deploy_android() {
 	info "Cleaning up remote output"
 	run_root "rm -rf ${remote_output}"
 
+	# Kept apart so a failed dump doesn't replace the last good one.
 	local dest_dir="$HERE/Tests/Android/$package"
+	if [[ $dump_status -ne 0 ]]; then
+		dest_dir+="-failed"
+	fi
 
 	if [[ -d "$dest_dir" ]]; then
 		info "Replacing existing $dest_dir"
@@ -235,6 +241,11 @@ deploy_android() {
 	info "Unpacking into $dest_dir"
 	unzip -q "$local_zip" -d "$dest_dir"
 	rm -f "$local_zip"
+
+	if [[ $dump_status -ne 0 ]]; then
+		err "Dump failed (dumper exit code $dump_status) - partial output and log: $dest_dir"
+		exit "$dump_status"
+	fi
 
 	ok "Dump ready: $dest_dir"
 	ok "Build TestSuit: $dest_dir/CppSDK/TestSuit/build.sh"

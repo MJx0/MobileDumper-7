@@ -19,7 +19,7 @@ setlocal enabledelayedexpansion
 ::
 :: Android (ADB):
 :: Builds, pushes and executes the dumper executable to dump a live game
-:: On success, it pulls dump to Tests\Android\<package>\
+:: Pulls the dump to Tests\Android\<package>\, or <package>-failed\ when the dump failed
 ::
 :: iOS (Theos):
 :: iOS Theos installs are macOS/Linux only - see deploy.sh.
@@ -189,6 +189,8 @@ IF "!ROOT_MODE!"=="direct" (
 ) ELSE (
 	adb shell -t "su -c '!DUMP_COMMAND!'"
 )
+:: A failed dump exits non-zero but still zips its log, so it must not stop the pull.
+SET "DUMP_STATUS=!ERRORLEVEL!"
 
 SET "REMOTE_ZIP="
 IF "!ROOT_MODE!"=="direct" (
@@ -228,7 +230,9 @@ IF !ERRORLEVEL! NEQ 0 EXIT /B 1
 CALL :info "Cleaning up remote output"
 CALL :run_root "rm -rf %REMOTE_OUTPUT%"
 
+:: Kept apart so a failed dump doesn't replace the last good one.
 SET "DEST_DIR=%HERE%\Tests\Android\%PACKAGE%"
+IF !DUMP_STATUS! NEQ 0 SET "DEST_DIR=!DEST_DIR!-failed"
 
 IF EXIST "%DEST_DIR%" (
 	CALL :info "Replacing existing %DEST_DIR%"
@@ -253,6 +257,11 @@ tar -xf "%LOCAL_ZIP%" -C "%DEST_DIR%"
 IF !ERRORLEVEL! NEQ 0 EXIT /B 1
 
 DEL /F /Q "%LOCAL_ZIP%"
+
+IF !DUMP_STATUS! NEQ 0 (
+	CALL :err "Dump failed (dumper exit code !DUMP_STATUS!) - partial output and log: %DEST_DIR%"
+	EXIT /B !DUMP_STATUS!
+)
 
 CALL :ok "Dump ready: %DEST_DIR%"
 CALL :ok "Build TestSuit: %DEST_DIR%\CppSDK\TestSuit\build.cmd"
