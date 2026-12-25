@@ -44,6 +44,32 @@ FLogger::FLogger(const std::string& Path)
 	std::error_code Ec;
 	std::filesystem::create_directories(std::filesystem::path(Path).parent_path(), Ec);
 	_FileStream.open(Path, std::ios::out | std::ios::trunc);
+	_bCapturePending = false;
+}
+
+void FLogger::SetFileStream(const std::string& FilePath)
+{
+	std::lock_guard<std::mutex> Lock(_Mutex);
+	_FileStream.close();
+	std::error_code Ec;
+	std::filesystem::create_directories(std::filesystem::path(FilePath).parent_path(), Ec);
+	_FileStream.open(FilePath, std::ios::out | std::ios::trunc);
+
+	if (_FileStream.is_open() && !_PendingLog.empty())
+	{
+		_FileStream << _PendingLog;
+		_FileStream.flush();
+	}
+
+	_PendingLog.clear();
+	_bCapturePending = false;
+}
+
+void FLogger::StartPendingCapture()
+{
+	std::lock_guard<std::mutex> Lock(_Mutex);
+	_PendingLog.clear();
+	_bCapturePending = true;
 }
 
 void FLogger::FmtWrite(ELogLevel LogLevel, const std::string& Msg)
@@ -127,6 +153,10 @@ void FLogger::FmtWrite(ELogLevel LogLevel, const std::string& Msg)
 			// if (LogLevel == ELogLevel::Warning || LogLevel == ELogLevel::Error)
 			_FileStream.flush();
 		}
+		else if (_bCapturePending && _PendingLog.size() + Msg.size() <= kMaxPendingBytes)
+		{
+			_PendingLog += Msg;
+		}
 	}
 
 	// Invoked outside the lock: the callback must stay free to log without deadlocking.
@@ -139,4 +169,8 @@ void FLogger::CloseFileStream()
 	std::lock_guard<std::mutex> Lock(_Mutex);
 	_FileStream.flush();
 	_FileStream.close();
+
+	// Messages after the dump (zipping, duration) belong to no file.
+	_PendingLog.clear();
+	_bCapturePending = false;
 }

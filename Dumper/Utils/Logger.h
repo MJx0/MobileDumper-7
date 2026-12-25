@@ -34,18 +34,20 @@ class FLogger
 	// CloseFileStream() can land between another thread's is_open() check and its write.
 	std::mutex _Mutex;
 
+	// The log file can only open once the dump folder is known, so earlier messages
+	// (target, profile, suspension) are held here and written first when it opens.
+	static constexpr size_t kMaxPendingBytes = 256 * 1024;
+	std::string _PendingLog;
+	bool _bCapturePending = true;
+
 public:
 	explicit FLogger() = default;
 	explicit FLogger(const std::string& Path);
 
-	inline void SetFileStream(const std::string& FilePath)
-	{
-		std::lock_guard<std::mutex> Lock(_Mutex);
-		_FileStream.close();
-		std::error_code Ec;
-		std::filesystem::create_directories(std::filesystem::path(FilePath).parent_path(), Ec);
-		_FileStream.open(FilePath, std::ios::out | std::ios::trunc);
-	}
+	void SetFileStream(const std::string& FilePath);
+
+	/// @brief Holds messages logged from now on until SetFileStream opens a file. Call at the start of each dump.
+	void StartPendingCapture();
 
 	inline void SetOnDidLogMessage(const std::function<void(ELogLevel LogLevel, const std::string& Msg)>& Func)
 	{
