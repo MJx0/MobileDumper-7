@@ -1538,7 +1538,7 @@ bool FInGenOffsets::Init_UStruct_SuperStruct()
 
 	const FScanRange Range = GetScanRange(EScanClass::UStruct);
 
-	this->UStruct.SuperStruct = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
+	this->UStruct.SuperStruct = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max, OffsetFinder::AsPointerDecrypt(MD7::Globals::GDecryptCallbacks.UStruct.SuperStruct));
 	return this->UStruct.SuperStruct != OffsetFinder::OffsetNotFound;
 }
 
@@ -1557,7 +1557,7 @@ bool FInGenOffsets::Init_UStruct_Children()
 		Infos.push_back({ObjectArray::FindObjectFast("Vector2D").GetAddress(), ObjectArray::FindObjectFastInOuter("X", "Vector2D").GetAddress()});
 		Infos.push_back({ObjectArray::FindObjectFast("Guid").GetAddress(), ObjectArray::FindObjectFastInOuter("A", "Guid").GetAddress()});
 
-		this->UStruct.Children = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
+		this->UStruct.Children = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max, OffsetFinder::AsPointerDecrypt(MD7::Globals::GDecryptCallbacks.UStruct.Children));
 		return this->UStruct.Children != OffsetFinder::OffsetNotFound;
 	}
 
@@ -1566,7 +1566,7 @@ bool FInGenOffsets::Init_UStruct_Children()
 
 	InternalSettings::bUseFProperty = true;
 
-	this->UStruct.Children = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
+	this->UStruct.Children = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max, OffsetFinder::AsPointerDecrypt(MD7::Globals::GDecryptCallbacks.UStruct.Children));
 	if (this->UStruct.Children != OffsetFinder::OffsetNotFound)
 		return true;
 
@@ -1593,7 +1593,9 @@ bool FInGenOffsets::Init_UStruct_Children()
 
 		for (const std::pair<void*, void*>& Info : Infos)
 		{
-			if (!Info.first || !IsOwnedFunction(Info.first, MD7::Globals::GMemory->Read<uintptr_t>(reinterpret_cast<uintptr_t>(Info.first) + Offset)))
+			const uintptr_t ChildAddr = reinterpret_cast<uintptr_t>(Info.first) + Offset;
+
+			if (!Info.first || !IsOwnedFunction(Info.first, MD7::Globals::GDecryptCallbacks.UStruct.Children({.Address = ChildAddr, .RawValue = MD7::Globals::GMemory->Read<uintptr_t>(ChildAddr)})))
 			{
 				bAllOwnFunction = false;
 				break;
@@ -1637,8 +1639,10 @@ bool FInGenOffsets::Init_UStruct_ChildProperties()
 
 	for (int32 Off = Range.AlignedMin(PtrSize); Off <= Range.LastStart(PtrSize); Off += PtrSize)
 	{
-		const uintptr_t ValA = MD7::Globals::GMemory->Read<uintptr_t>(reinterpret_cast<uintptr_t>(ObjA) + Off);
-		const uintptr_t ValB = MD7::Globals::GMemory->Read<uintptr_t>(reinterpret_cast<uintptr_t>(ObjB) + Off);
+		const uintptr_t AddrA = reinterpret_cast<uintptr_t>(ObjA) + Off;
+		const uintptr_t AddrB = reinterpret_cast<uintptr_t>(ObjB) + Off;
+		const uintptr_t ValA  = MD7::Globals::GDecryptCallbacks.UStruct.ChildProperties({.Address = AddrA, .RawValue = MD7::Globals::GMemory->Read<uintptr_t>(AddrA)});
+		const uintptr_t ValB  = MD7::Globals::GDecryptCallbacks.UStruct.ChildProperties({.Address = AddrB, .RawValue = MD7::Globals::GMemory->Read<uintptr_t>(AddrB)});
 
 		if (!MD7::Globals::GMemory->IsAddressReadable(ValA) || !MD7::Globals::GMemory->IsAddressReadable(ValB))
 			continue;
@@ -1677,7 +1681,7 @@ bool FInGenOffsets::Init_UStruct_Size()
 
 	const FScanRange Range = GetScanRange(EScanClass::UStruct);
 
-	this->UStruct.Size = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
+	this->UStruct.Size = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max, MD7::Globals::GDecryptCallbacks.UStruct.Size);
 	return this->UStruct.Size != OffsetFinder::OffsetNotFound;
 }
 
@@ -1696,11 +1700,11 @@ bool FInGenOffsets::Init_UStruct_MinAlignment()
 	Infos.push_back({ObjectArray::FindObjectFast("Matrix", EClassCastFlags::ScriptStruct).GetAddress(), 0x10});
 
 	int32 Score = 0, TotalConsidered = 0;
-	this->UStruct.MinAlignment = OffsetFinder::FindOffsetByScore(Infos, Range.Min, Range.Max, &Score, &TotalConsidered, {this->UStruct.Size});
+	this->UStruct.MinAlignment = OffsetFinder::FindOffsetByScore(Infos, Range.Min, Range.Max, &Score, &TotalConsidered, {this->UStruct.Size}, MD7::Globals::GDecryptCallbacks.UStruct.MinAlignment);
 
 	// An int16 MinAlignment can sit at a 2-aligned offset (e.g. after another int16), which the 4-byte step skips.
 	if (this->UStruct.MinAlignment == OffsetFinder::OffsetNotFound)
-		this->UStruct.MinAlignment = OffsetFinder::FindOffsetByScore<sizeof(int16_t)>(Infos, Range.Min, Range.Max, &Score, &TotalConsidered, {this->UStruct.Size});
+		this->UStruct.MinAlignment = OffsetFinder::FindOffsetByScore<sizeof(int16_t)>(Infos, Range.Min, Range.Max, &Score, &TotalConsidered, {this->UStruct.Size}, MD7::Globals::GDecryptCallbacks.UStruct.MinAlignment);
 
 	if (this->UStruct.MinAlignment != OffsetFinder::OffsetNotFound && Score < TotalConsidered)
 		MD7::Globals::GLogger.FmtWrite(ELogLevel::Warning, "Init_UStruct_MinAlignment: Only {}/{} reference entries agreed at 0x{:X}\n", Score, TotalConsidered, this->UStruct.MinAlignment);
@@ -1774,14 +1778,16 @@ bool FInGenOffsets::Init_UFunction_FunctionFlags()
 
 	const FScanRange Range = GetScanRange(EScanClass::UFunction);
 
-	int32 Ret = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
+	const FDecryptFn<EFunctionFlags>& DecryptFlags = MD7::Globals::GDecryptCallbacks.UFunction.FunctionFlags;
+
+	int32 Ret = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max, DecryptFlags);
 
 	if (Ret == OffsetFinder::OffsetNotFound)
 	{
 		for (auto& [_, Flags] : Infos)
 			Flags |= EFunctionFlags::RequiredAPI;
 
-		Ret = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
+		Ret = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max, DecryptFlags);
 	}
 
 	this->UFunction.FunctionFlags = Ret;
@@ -1804,7 +1810,7 @@ bool FInGenOffsets::Init_UFunction_NumParams()
 
 	const FScanRange Range = GetScanRange(EScanClass::UFunction);
 
-	this->UFunction.NumParams = OffsetFinder::FindOffset<1>(Infos, Range.Min, Range.Max);
+	this->UFunction.NumParams = OffsetFinder::FindOffset<1>(Infos, Range.Min, Range.Max, MD7::Globals::GDecryptCallbacks.UFunction.NumParams);
 
 	return this->UFunction.NumParams != OffsetFinder::OffsetNotFound;
 }
@@ -1825,7 +1831,7 @@ bool FInGenOffsets::Init_UFunction_ParamSize()
 
 	const FScanRange Range = GetScanRange(EScanClass::UFunction);
 
-	this->UFunction.ParamSize = OffsetFinder::FindOffset<2>(Infos, Range.Min, Range.Max);
+	this->UFunction.ParamSize = OffsetFinder::FindOffset<2>(Infos, Range.Min, Range.Max, MD7::Globals::GDecryptCallbacks.UFunction.ParamSize);
 
 	return this->UFunction.ParamSize != OffsetFinder::OffsetNotFound;
 }
@@ -1846,12 +1852,20 @@ bool FInGenOffsets::Init_UFunction_ExecFunction()
 
 	const FScanRange Range = GetScanRange(EScanClass::UFunction);
 
+	const FDecryptFn<uintptr_t>& DecryptExec = MD7::Globals::GDecryptCallbacks.UFunction.ExecFunction;
+
 	const ModuleInfo ModInfo = MD7::Globals::GMemory->GetUnrealModule();
 	for (int i = Range.AlignedMin(sizeof(void*)); i <= Range.LastStart(sizeof(void*)); i += sizeof(void*))
 	{
-		uintptr_t A = MD7::Globals::GMemory->Read<uintptr_t>(WasInputKeyJustPressed + i);
-		uintptr_t B = MD7::Globals::GMemory->Read<uintptr_t>(ToggleSpeaking + i);
-		uintptr_t C = MD7::Globals::GMemory->Read<uintptr_t>(SwitchLevel_Or_FOV + i);
+		const auto ReadExec = [&](uintptr_t Function) -> uintptr_t
+		{
+			const uintptr_t Addr = Function + i;
+			return DecryptExec({.Address = Addr, .RawValue = MD7::Globals::GMemory->Read<uintptr_t>(Addr)});
+		};
+
+		const uintptr_t A = ReadExec(WasInputKeyJustPressed);
+		const uintptr_t B = ReadExec(ToggleSpeaking);
+		const uintptr_t C = ReadExec(SwitchLevel_Or_FOV);
 
 		if (ModInfo.Contains(A) && ModInfo.Contains(B) && ModInfo.Contains(C))
 		{
@@ -1896,7 +1910,7 @@ bool FInGenOffsets::Init_UClass_CastFlags()
 
 	const FScanRange Range = GetScanRange(EScanClass::UClass);
 
-	this->UClass.CastFlags = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
+	this->UClass.CastFlags = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max, MD7::Globals::GDecryptCallbacks.UClass.CastFlags);
 	return this->UClass.CastFlags != OffsetFinder::OffsetNotFound;
 }
 
@@ -1911,7 +1925,7 @@ bool FInGenOffsets::Init_UClass_ClassDefaultObject()
 
 	const FScanRange Range = GetScanRange(EScanClass::UClass);
 
-	this->UClass.ClassDefaultObject = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max);
+	this->UClass.ClassDefaultObject = OffsetFinder::FindOffset(Infos, Range.Min, Range.Max, OffsetFinder::AsPointerDecrypt(MD7::Globals::GDecryptCallbacks.UClass.ClassDefaultObject));
 	return this->UClass.ClassDefaultObject != OffsetFinder::OffsetNotFound;
 }
 
@@ -1957,7 +1971,7 @@ bool FInGenOffsets::Init_UClass_InitImplementedInterfaces()
 
 		for (const uint8* ClassPtr : SampledClasses)
 		{
-			const auto Interfaces = MD7::Globals::GMemory->Read<TArray<FImplementedInterface>>(reinterpret_cast<uintptr_t>(ClassPtr) + Offset);
+			const auto Interfaces = UEClass::ReadImplementedInterfaces(reinterpret_cast<uintptr_t>(ClassPtr) + Offset);
 
 			// Most classes implement nothing, so an empty array is the common case and says nothing
 			// either way.

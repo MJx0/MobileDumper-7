@@ -167,6 +167,9 @@ the game actually encrypts.
 | `Statics` | `GObjects`, `GNames` — the global pointers; `GEngine`, `GWorld` — candidate slot values during the static-offset fallback scan |
 | `FName` | `CompIdx`, `Number` |
 | `UObject` | `Flags`, `Index`, `Class`, `Outer` |
+| `UStruct` | `SuperStruct`, `Children`, `ChildProperties`, `Size`, `MinAlignment` |
+| `UClass` | `CastFlags`, `ClassDefaultObject`, `ImplementedInterfaces` — the data pointer of the array, its count is read as stored |
+| `UFunction` | `FunctionFlags`, `NumParams`, `ParamSize`, `ExecFunction` — a hook may read a wider word from `Address` when the count or size is stored in a larger encoded field |
 | `UProperty`/`FProperty` | `ArrayDim`, `ElementSize`, `PropertyFlags`, `Offset_Internal` |
 | `NameStorage` | `Chunk`, `Entry` — chunk/block and name entry addresses, shared by both name layouts |
 | `String` | `UTF8`, `UTF16`, `UTF32` — read and decrypt a name's characters from the address `StringAddr` resolved, so they may come from anywhere |

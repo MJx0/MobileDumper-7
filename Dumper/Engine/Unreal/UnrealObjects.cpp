@@ -661,27 +661,32 @@ std::pair<uint8_t, bool> UEEnum::GetSizeSignedPair() const
 
 UEStruct UEStruct::GetSuper() const
 {
-	return UEStruct(reinterpret_cast<void*>(MD7::Globals::GMemory->Read<uintptr_t>(reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UStruct.SuperStruct)));
+	const uintptr_t Addr = reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UStruct.SuperStruct;
+	return UEStruct(reinterpret_cast<void*>(MD7::Globals::GDecryptCallbacks.UStruct.SuperStruct({.Address = Addr, .RawValue = MD7::Globals::GMemory->Read<uintptr_t>(Addr)})));
 }
 
 UEField UEStruct::GetChild() const
 {
-	return UEField(reinterpret_cast<void*>(MD7::Globals::GMemory->Read<uintptr_t>(reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UStruct.Children)));
+	const uintptr_t Addr = reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UStruct.Children;
+	return UEField(reinterpret_cast<void*>(MD7::Globals::GDecryptCallbacks.UStruct.Children({.Address = Addr, .RawValue = MD7::Globals::GMemory->Read<uintptr_t>(Addr)})));
 }
 
 UEFField UEStruct::GetChildProperties() const
 {
-	return UEFField(reinterpret_cast<void*>(MD7::Globals::GMemory->Read<uintptr_t>(reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UStruct.ChildProperties)));
+	const uintptr_t Addr = reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UStruct.ChildProperties;
+	return UEFField(reinterpret_cast<void*>(MD7::Globals::GDecryptCallbacks.UStruct.ChildProperties({.Address = Addr, .RawValue = MD7::Globals::GMemory->Read<uintptr_t>(Addr)})));
 }
 
 int16 UEStruct::GetMinAlignment() const
 {
-	return MD7::Globals::GMemory->Read<int16>(reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UStruct.MinAlignment);
+	const uintptr_t Addr = reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UStruct.MinAlignment;
+	return MD7::Globals::GDecryptCallbacks.UStruct.MinAlignment({.Address = Addr, .RawValue = MD7::Globals::GMemory->Read<int16>(Addr)});
 }
 
 int32 UEStruct::GetStructSize() const
 {
-	return MD7::Globals::GMemory->Read<int32>(reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UStruct.Size);
+	const uintptr_t SizeAddr = reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UStruct.Size;
+	return MD7::Globals::GDecryptCallbacks.UStruct.Size({.Address = SizeAddr, .RawValue = MD7::Globals::GMemory->Read<int32>(SizeAddr)});
 }
 
 bool UEStruct::HasType(UEStruct Type) const
@@ -851,7 +856,8 @@ bool UEStruct::HasMembers() const
 
 EClassCastFlags UEClass::GetCastFlags() const
 {
-	return MD7::Globals::GMemory->Read<EClassCastFlags>(reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UClass.CastFlags);
+	const uintptr_t FlagsAddr = reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UClass.CastFlags;
+	return MD7::Globals::GDecryptCallbacks.UClass.CastFlags({.Address = FlagsAddr, .RawValue = MD7::Globals::GMemory->Read<EClassCastFlags>(FlagsAddr)});
 }
 
 std::string UEClass::StringifyCastFlags() const
@@ -866,12 +872,32 @@ bool UEClass::IsType(EClassCastFlags TypeFlag) const
 
 UEObject UEClass::GetDefaultObject() const
 {
-	return UEObject(reinterpret_cast<void*>(MD7::Globals::GMemory->Read<uintptr_t>(reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UClass.ClassDefaultObject)));
+	const uintptr_t Addr = reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UClass.ClassDefaultObject;
+	return UEObject(reinterpret_cast<void*>(MD7::Globals::GDecryptCallbacks.UClass.ClassDefaultObject({.Address = Addr, .RawValue = MD7::Globals::GMemory->Read<uintptr_t>(Addr)})));
+}
+
+TArray<FImplementedInterface> UEClass::ReadImplementedInterfaces(uintptr_t Address)
+{
+	// TArray keeps its data pointer protected, so the decrypted pointer is patched into a raw copy.
+	struct FRawArray
+	{
+		uintptr_t Data;
+		int32 Num;
+		int32 Max;
+	};
+	static_assert(sizeof(FRawArray) == sizeof(TArray<FImplementedInterface>), "FRawArray must mirror TArray's layout.");
+
+	FRawArray Raw = MD7::Globals::GMemory->Read<FRawArray>(Address);
+	Raw.Data      = MD7::Globals::GDecryptCallbacks.UClass.ImplementedInterfaces({.Address = Address, .RawValue = Raw.Data});
+
+	TArray<FImplementedInterface> Result;
+	std::memcpy(&Result, &Raw, sizeof(Raw));
+	return Result;
 }
 
 TArray<FImplementedInterface> UEClass::GetImplementedInterfaces() const
 {
-	return MD7::Globals::GMemory->Read<TArray<FImplementedInterface>>(reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UClass.ImplementedInterfaces);
+	return ReadImplementedInterfaces(reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UClass.ImplementedInterfaces);
 }
 
 UEFunction UEClass::GetFunction(const std::string& ClassName, const std::string& FuncName) const
@@ -895,7 +921,8 @@ UEFunction UEClass::GetFunction(const std::string& ClassName, const std::string&
 
 EFunctionFlags UEFunction::GetFunctionFlags() const
 {
-	return MD7::Globals::GMemory->Read<EFunctionFlags>(reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UFunction.FunctionFlags);
+	const uintptr_t Addr = reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UFunction.FunctionFlags;
+	return MD7::Globals::GDecryptCallbacks.UFunction.FunctionFlags({.Address = Addr, .RawValue = MD7::Globals::GMemory->Read<EFunctionFlags>(Addr)});
 }
 
 bool UEFunction::HasFlags(EFunctionFlags FuncFlags) const
@@ -905,17 +932,20 @@ bool UEFunction::HasFlags(EFunctionFlags FuncFlags) const
 
 uint8 UEFunction::GetNumParams() const
 {
-	return MD7::Globals::GMemory->Read<uint8>(reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UFunction.NumParams);
+	const uintptr_t Addr = reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UFunction.NumParams;
+	return MD7::Globals::GDecryptCallbacks.UFunction.NumParams({.Address = Addr, .RawValue = MD7::Globals::GMemory->Read<uint8>(Addr)});
 }
 
 uint16 UEFunction::GetParamSize() const
 {
-	return MD7::Globals::GMemory->Read<uint16>(reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UFunction.ParamSize);
+	const uintptr_t Addr = reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UFunction.ParamSize;
+	return MD7::Globals::GDecryptCallbacks.UFunction.ParamSize({.Address = Addr, .RawValue = MD7::Globals::GMemory->Read<uint16>(Addr)});
 }
 
 void* UEFunction::GetExecFunction() const
 {
-	return reinterpret_cast<void*>(MD7::Globals::GMemory->Read<uintptr_t>(reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UFunction.ExecFunction));
+	const uintptr_t Addr = reinterpret_cast<uintptr_t>(Object) + MD7::Globals::GOffsets.UFunction.ExecFunction;
+	return reinterpret_cast<void*>(MD7::Globals::GDecryptCallbacks.UFunction.ExecFunction({.Address = Addr, .RawValue = MD7::Globals::GMemory->Read<uintptr_t>(Addr)}));
 }
 
 UEProperty UEFunction::GetReturnProperty() const

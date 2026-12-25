@@ -95,8 +95,17 @@ namespace OffsetFinder
 		return HighestFoundOffset;
 	}
 
+	/// @brief Adapts a pointer hook to the void* value type FindOffset takes for pointer fields.
+	inline FDecryptFn<void*> AsPointerDecrypt(const FDecryptFn<uintptr_t>& DecryptFn)
+	{
+		return [DecryptFn](const FDecryptContext<void*>& Context) -> void*
+		{
+			return reinterpret_cast<void*>(DecryptFn({.Address = Context.Address, .RawValue = reinterpret_cast<uintptr_t>(Context.RawValue)}));
+		};
+	}
+
 	template <int Alignement = 4, typename T>
-	int32_t FindOffsetByScore(const std::vector<std::pair<void*, T>>& ObjectValuePair, int32_t MinOffset, int32_t MaxOffset, int32_t* OutScore = nullptr, int32_t* OutTotalConsidered = nullptr, const std::vector<int32_t>& ExcludeOffsets = {})
+	int32_t FindOffsetByScore(const std::vector<std::pair<void*, T>>& ObjectValuePair, int32_t MinOffset, int32_t MaxOffset, int32_t* OutScore = nullptr, int32_t* OutTotalConsidered = nullptr, const std::vector<int32_t>& ExcludeOffsets = {}, const FDecryptFn<T>& DecryptFn = {})
 	{
 		int32_t TotalConsidered = 0;
 		for (const auto& Entry : ObjectValuePair)
@@ -114,7 +123,15 @@ namespace OffsetFinder
 			int32_t Score = 0;
 			for (const auto& [Ptr, Expected] : ObjectValuePair)
 			{
-				if (Ptr && MD7::Globals::GMemory->Read<T>(reinterpret_cast<uintptr_t>(Ptr) + Off) == Expected)
+				if (!Ptr)
+					continue;
+
+				const uintptr_t ProbeAddr = reinterpret_cast<uintptr_t>(Ptr) + Off;
+				T TypedValueAtOffset      = MD7::Globals::GMemory->Read<T>(ProbeAddr);
+				if (DecryptFn)
+					TypedValueAtOffset = DecryptFn({.Address = ProbeAddr, .RawValue = TypedValueAtOffset});
+
+				if (TypedValueAtOffset == Expected)
 					Score++;
 			}
 
@@ -143,9 +160,16 @@ namespace OffsetFinder
 	}
 
 	template <typename T, int Alignement = alignof(T)>
-	void DumpOffsetCandidates(const std::vector<std::pair<void*, T>>& ObjectValuePair, int32_t MinOffset, int32_t MaxOffset, const std::string& Tag)
+	void DumpOffsetCandidates(const std::vector<std::pair<void*, T>>& ObjectValuePair, int32_t MinOffset, int32_t MaxOffset, const std::string& Tag, const FDecryptFn<T>& DecryptFn = {})
 	{
 		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "[OffsetDump:{}] Scanning [0x{:X}, 0x{:X}) step 0x{:X} across {} entrie(s)\n", Tag, MinOffset, MaxOffset, Alignement, ObjectValuePair.size());
+
+		const auto ReadProbe = [&DecryptFn](void* Ptr, int32_t Off) -> T
+		{
+			const uintptr_t ProbeAddr = reinterpret_cast<uintptr_t>(Ptr) + Off;
+			T Value                   = MD7::Globals::GMemory->Read<T>(ProbeAddr);
+			return DecryptFn ? DecryptFn({.Address = ProbeAddr, .RawValue = Value}) : Value;
+		};
 
 		std::vector<std::vector<int32_t>> PerEntryMatches(ObjectValuePair.size());
 
@@ -163,7 +187,7 @@ namespace OffsetFinder
 
 			for (int32_t Off = MinOffset; Off < MaxOffset; Off += Alignement)
 			{
-				if (MD7::Globals::GMemory->Read<T>(reinterpret_cast<uintptr_t>(Ptr) + Off) == Expected)
+				if (ReadProbe(Ptr, Off) == Expected)
 					PerEntryMatches[i].push_back(Off);
 			}
 
@@ -189,7 +213,7 @@ namespace OffsetFinder
 				const bool bMatches = std::find(PerEntryMatches[i].begin(), PerEntryMatches[i].end(), Off) != PerEntryMatches[i].end();
 				bAllMatch           = bAllMatch && bMatches;
 
-				const T ValueAtOff  = MD7::Globals::GMemory->Read<T>(reinterpret_cast<uintptr_t>(Ptr) + Off);
+				const T ValueAtOff  = ReadProbe(Ptr, Off);
 				Row                += fmt::format("  [{}]={}{}", i, HexOf(ValueAtOff), bMatches ? "*" : " ");
 			}
 

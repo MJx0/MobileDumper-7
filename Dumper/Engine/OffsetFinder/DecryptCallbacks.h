@@ -134,6 +134,46 @@ struct FDecryptCallbacks
 		FDecryptFn<uintptr_t> Outer = DecryptIdentity<uintptr_t>;
 	} UObject;
 
+	/// @brief Hooks for UStruct fields.
+	struct FUStructCallbacks
+	{
+		/// @brief Decrypts the super struct pointer.
+		FDecryptFn<uintptr_t> SuperStruct = DecryptIdentity<uintptr_t>;
+		/// @brief Decrypts the first child UField pointer.
+		FDecryptFn<uintptr_t> Children = DecryptIdentity<uintptr_t>;
+		/// @brief Decrypts the first child FField (property) pointer.
+		FDecryptFn<uintptr_t> ChildProperties = DecryptIdentity<uintptr_t>;
+		/// @brief Decrypts a struct's size in bytes.
+		FDecryptFn<int32> Size = DecryptIdentity<int32>;
+		/// @brief Decrypts a struct's minimum alignment.
+		FDecryptFn<int16> MinAlignment = DecryptIdentity<int16>;
+	} UStruct;
+
+	/// @brief Hooks for UClass fields.
+	struct FUClassCallbacks
+	{
+		/// @brief Decrypts a class's cast flags bitmask.
+		FDecryptFn<EClassCastFlags> CastFlags = DecryptIdentity<EClassCastFlags>;
+		/// @brief Decrypts the class default object pointer.
+		FDecryptFn<uintptr_t> ClassDefaultObject = DecryptIdentity<uintptr_t>;
+		/// @brief Decrypts the data pointer of the implemented interfaces array; its count is read as stored.
+		FDecryptFn<uintptr_t> ImplementedInterfaces = DecryptIdentity<uintptr_t>;
+	} UClass;
+
+	/// @brief Hooks for UFunction fields.
+	struct FUFunctionCallbacks
+	{
+		/// @brief Decrypts a function's flags bitmask.
+		FDecryptFn<EFunctionFlags> FunctionFlags = DecryptIdentity<EFunctionFlags>;
+		/// @brief Decrypts the parameter count. A hook may read a wider word from Address when the
+		/// target stores the count in a larger encoded field.
+		FDecryptFn<uint8> NumParams = DecryptIdentity<uint8>;
+		/// @brief Decrypts the byte size of the parameter block.
+		FDecryptFn<uint16> ParamSize = DecryptIdentity<uint16>;
+		/// @brief Decrypts the native exec function pointer.
+		FDecryptFn<uintptr_t> ExecFunction = DecryptIdentity<uintptr_t>;
+	} UFunction;
+
 	/// @brief Hooks for FProperty/UProperty fields.
 	struct FPropertyCallbacks
 	{

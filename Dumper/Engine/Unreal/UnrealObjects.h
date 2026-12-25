@@ -240,6 +240,9 @@ public:
 	UEObject GetDefaultObject() const;
 	TArray<FImplementedInterface> GetImplementedInterfaces() const;
 
+	/// @brief Reads the implemented interfaces array stored at @p Address, running its data pointer through the decrypt hook.
+	static TArray<FImplementedInterface> ReadImplementedInterfaces(uintptr_t Address);
+
 	UEFunction GetFunction(const std::string& ClassName, const std::string& FuncName) const;
 };
 
