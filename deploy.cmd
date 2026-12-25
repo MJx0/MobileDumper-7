@@ -213,6 +213,7 @@ IF "!ROOT_MODE!"=="direct" (
 
 IF "!REMOTE_ZIP!"=="" (
 	CALL :err "No dump zip produced under %REMOTE_OUTPUT% - check the dumper output above"
+	CALL :run_root "rm -rf %REMOTE_OUTPUT%"
 	EXIT /B 1
 )
 

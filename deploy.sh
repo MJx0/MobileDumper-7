@@ -218,6 +218,7 @@ deploy_android() {
 
 	if [[ -z "$remote_zip" ]]; then
 		err "No dump zip produced under ${remote_output} - check the dumper output above"
+		run_root "rm -rf ${remote_output}"
 		rm -f "$log_file"
 		exit 1
 	fi
