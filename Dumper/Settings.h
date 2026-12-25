@@ -127,7 +127,7 @@ struct FSettings
 			/// Empty emits a default built for the layout that was detected.
 			std::string GetGObjectsBody = "";
 
-			/// Override body for @c InSDKUtils::GetNameByIndex().
+			/// Override body for @c InSDKUtils::GetNameByIndex(). @c Index is the decoded comparison index.
 			/// Empty emits a default built for the layout that was detected.
 			std::string GetNameByIndexFuncBody = "";
 
@@ -138,10 +138,6 @@ struct FSettings
 			/// Override body for @c InSDKUtils::GetObjectItemByIndex().
 			/// Empty emits a default built for the layout that was detected.
 			std::string GetObjectItemByIndexFuncBody = "";
-
-			/// Override body for @c FUObjectItem::GetObject(), for an item that does not hold its object as one plain pointer.
-			/// Empty emits a default that passes the Object field through @c DecryptionUtils::DecryptFObjectItemEntry.
-			std::string ObjectItemGetObjectFuncBody = "";
 
 			/// Customisable body for @c InSDKUtils::CallGameFunction.
 			std::string CallGameFunction =
@@ -206,6 +202,153 @@ struct FSettings
 			/// Empty emits a default no-op.
 			std::string DecryptFNameUTF32FuncBody = "";
 		} DecryptionUtils;
+
+		/**
+		 * Bodies of the getters through which the SDK reads every field that has a hook in @c FDecryptCallbacks.
+		 *
+		 * Such a field is private in the generated struct and only readable through an inline getter named after it
+		 * (@c UObject::GetIndex(), @c UClass::GetCastFlags(), @c FUObjectItem::GetObject() ...), so no SDK code can
+		 * read it as stored. Each entry is that getter's body, braces included. It runs inside the struct, so it can
+		 * read the field and anything next to it through @c this. Empty emits a default that returns the field as stored.
+		 * The layout fixes which struct carries a field, so entries for an absent field are ignored.
+		 */
+		struct FEngineFieldAccessors
+		{
+			struct FNameAccessors
+			{
+				/// Body of @c FName::GetComparisonIndex().
+				std::string CompIdx = "";
+				/// Body of @c FName::GetNumber().
+				std::string Number = "";
+			} FName;
+
+			struct FUObjectAccessors
+			{
+				/// Body of @c UObject::GetFlags().
+				std::string Flags = "";
+				/// Body of @c UObject::GetIndex().
+				std::string Index = "";
+				/// Body of @c UObject::GetClass().
+				std::string Class = "";
+				/// Body of @c UObject::GetOuter().
+				std::string Outer = "";
+			} UObject;
+
+			struct FUStructAccessors
+			{
+				/// Body of @c UStruct::GetSuperStruct().
+				std::string SuperStruct = "";
+				/// Body of @c UStruct::GetChildren().
+				std::string Children = "";
+				/// Body of @c UStruct::GetChildProperties().
+				std::string ChildProperties = "";
+				/// Body of @c UStruct::GetSize().
+				std::string Size = "";
+				/// Body of @c UStruct::GetMinAlignment().
+				std::string MinAlignment = "";
+			} UStruct;
+
+			struct FUClassAccessors
+			{
+				/// Body of @c UClass::GetCastFlags().
+				std::string CastFlags = "";
+				/// Body of @c UClass::GetClassDefaultObject().
+				std::string ClassDefaultObject = "";
+				/// Body of @c UClass::GetImplementedInterfaces(). The hook decrypts the array's data pointer.
+				std::string ImplementedInterfaces = "";
+			} UClass;
+
+			struct FUFunctionAccessors
+			{
+				/// Body of @c UFunction::GetFunctionFlags().
+				std::string FunctionFlags = "";
+				/// Body of @c UFunction::SetFunctionFlags(EFunctionFlags Value), which generated functions call to mark
+				/// a function native around ProcessEvent. A game that encrypts the flags encrypts @c Value here.
+				std::string SetFunctionFlags = "";
+				/// Body of @c UFunction::GetNumParams().
+				std::string NumParams = "";
+				/// Body of @c UFunction::GetParamSize().
+				std::string ParamSize = "";
+				/// Body of @c UFunction::GetExecFunction().
+				std::string ExecFunction = "";
+			} UFunction;
+
+			struct FPropertyAccessors
+			{
+				/// Body of @c FProperty::GetArrayDim() (@c UProperty on engines without FProperty).
+				std::string ArrayDim = "";
+				/// Body of @c FProperty::GetElementSize().
+				std::string ElementSize = "";
+				/// Body of @c FProperty::GetPropertyFlags().
+				std::string PropertyFlags = "";
+				/// Body of @c FProperty::GetOffset().
+				std::string Offset_Internal = "";
+			} Property;
+
+			struct FNameArrayAccessors
+			{
+				/// Body of @c TNameEntryArray::GetNumElements().
+				std::string NumElements = "";
+
+				struct FNameEntryAccessors
+				{
+					/// Body of @c FNameEntry::GetIndex().
+					std::string Index = "";
+				} FNameEntry;
+			} NameArray;
+
+			struct FNamePoolAccessors
+			{
+				/// Body of @c FNamePool::GetMaxChunkIndex().
+				std::string MaxChunkIndex = "";
+				/// Body of @c FNamePool::GetByteCursor().
+				std::string ByteCursor = "";
+
+				struct FNameEntryAccessors
+				{
+					/// Body of @c FNameEntry::GetHeader().
+					std::string Header = "";
+				} FNameEntry;
+			} NamePool;
+
+			struct FFixedObjectsAccessors
+			{
+				/// Body of @c TUObjectArray::GetObjects().
+				std::string Objects = "";
+				/// Body of @c TUObjectArray::GetNumElements().
+				std::string NumObjects = "";
+				/// Body of @c TUObjectArray::GetMaxElements().
+				std::string MaxObjects = "";
+
+				struct FUObjectItemAccessors
+				{
+					/// Body of @c FUObjectItem::GetObject(). Empty emits a default that passes the field through
+					/// @c DecryptionUtils::DecryptFObjectItemEntry.
+					std::string Object = "";
+				} FUObjectItem;
+			} FixedObjects;
+
+			struct FChunkedObjectsAccessors
+			{
+				/// Body of @c TUObjectArray::GetObjects().
+				std::string Objects = "";
+				/// Body of @c TUObjectArray::GetNumElements().
+				std::string NumElements = "";
+				/// Body of @c TUObjectArray::GetMaxElements().
+				std::string MaxElements = "";
+				/// Body of @c TUObjectArray::GetMaxChunks().
+				std::string MaxChunks = "";
+				/// Body of @c TUObjectArray::GetNumChunks().
+				std::string NumChunks = "";
+
+				struct FUObjectItemAccessors
+				{
+					/// Body of @c FUObjectItem::GetObject(). Empty emits a default that passes the field through
+					/// @c DecryptionUtils::DecryptFObjectItemEntry.
+					std::string Object = "";
+				} FUObjectItem;
+			} ChunkedObjects;
+		} EngineFieldAccessors;
 
 		/// When true, omits @c UWorld::GetWorld() from the generated SDK and
 		/// forces callers to obtain the world via a @c UEngine instance instead.

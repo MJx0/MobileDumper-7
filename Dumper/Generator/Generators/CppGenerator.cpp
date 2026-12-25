@@ -20,20 +20,180 @@
 #include "../Managers/MemberManager.h"
 #include "../Wrappers/MemberWrappers.h"
 
-inline std::string GetTypeFromSize(uint8 Size, bool bIsSigned = false)
+namespace CppGeneratorUtils
 {
-	switch (Size)
+	inline std::string GetTypeFromSize(uint8 Size, bool bIsSigned = false)
 	{
-	case 1:
-		return bIsSigned ? "int8" : "uint8";
-	case 2:
-		return bIsSigned ? "int16" : "uint16";
-	case 4:
-		return bIsSigned ? "int32" : "uint32";
-	case 8:
-		return bIsSigned ? "int64" : "uint64";
-	default:
-		return "INVALID_TYPE_SIZE_FOR_BIT_PADDING";
+		switch (Size)
+		{
+		case 1:
+			return bIsSigned ? "int8" : "uint8";
+		case 2:
+			return bIsSigned ? "int16" : "uint16";
+		case 4:
+			return bIsSigned ? "int32" : "uint32";
+		case 8:
+			return bIsSigned ? "int64" : "uint64";
+		default:
+			return "INVALID_TYPE_SIZE_FOR_BIT_PADDING";
+		}
+	}
+
+	/// @brief A struct member with a decryption hook: private in the SDK and read only through its getter.
+	struct FEngineFieldAccessor
+	{
+		const char* StructName;
+		const char* MemberName;
+		const char* GetterName;
+		const std::string* GetterBody;
+		const char* SetterName        = nullptr;
+		const std::string* SetterBody = nullptr;
+	};
+
+	const std::vector<FEngineFieldAccessor>& GetEngineFieldAccessors()
+	{
+		static std::vector<FEngineFieldAccessor> Accessors;
+
+		if (!Accessors.empty())
+			return Accessors;
+
+		const FSettings::CppGenerator::FEngineFieldAccessors& Bodies = MD7::Globals::GSettings.CppGenerator.EngineFieldAccessors;
+		const char* PropertyStruct                             = InternalSettings::bUseFProperty ? "FProperty" : "UProperty";
+
+		Accessors = {
+		    {"FName", "ComparisonIndex", "GetComparisonIndex", &Bodies.FName.CompIdx},
+		    {"FName", "Number", "GetNumber", &Bodies.FName.Number},
+
+		    {"UObject", "Flags", "GetFlags", &Bodies.UObject.Flags},
+		    {"UObject", "Index", "GetIndex", &Bodies.UObject.Index},
+		    {"UObject", "Class", "GetClass", &Bodies.UObject.Class},
+		    {"UObject", "Outer", "GetOuter", &Bodies.UObject.Outer},
+
+		    {"UStruct", "SuperStruct", "GetSuperStruct", &Bodies.UStruct.SuperStruct},
+		    {"UStruct", "Children", "GetChildren", &Bodies.UStruct.Children},
+		    {"UStruct", "ChildProperties", "GetChildProperties", &Bodies.UStruct.ChildProperties},
+		    {"UStruct", "Size", "GetSize", &Bodies.UStruct.Size},
+		    {"UStruct", "MinAlignment", "GetMinAlignment", &Bodies.UStruct.MinAlignment},
+
+		    {"UClass", "CastFlags", "GetCastFlags", &Bodies.UClass.CastFlags},
+		    {"UClass", "ClassDefaultObject", "GetClassDefaultObject", &Bodies.UClass.ClassDefaultObject},
+		    {"UClass", "ImplementedInterfaces", "GetImplementedInterfaces", &Bodies.UClass.ImplementedInterfaces},
+
+		    {"UFunction", "FunctionFlags", "GetFunctionFlags", &Bodies.UFunction.FunctionFlags, "SetFunctionFlags", &Bodies.UFunction.SetFunctionFlags},
+		    {"UFunction", "NumParams", "GetNumParams", &Bodies.UFunction.NumParams},
+		    {"UFunction", "ParamSize", "GetParamSize", &Bodies.UFunction.ParamSize},
+		    {"UFunction", "ExecFunction", "GetExecFunction", &Bodies.UFunction.ExecFunction},
+
+		    {PropertyStruct, "ArrayDim", "GetArrayDim", &Bodies.Property.ArrayDim},
+		    {PropertyStruct, "ElementSize", "GetElementSize", &Bodies.Property.ElementSize},
+		    {PropertyStruct, "PropertyFlags", "GetPropertyFlags", &Bodies.Property.PropertyFlags},
+		    {PropertyStruct, "Offset", "GetOffset", &Bodies.Property.Offset_Internal},
+		};
+
+		if (MD7::Globals::GLayouts.NamesLayout->GetType() == ENamesType::Array)
+		{
+			Accessors.push_back({"TNameEntryArray", "NumElements", "GetNumElements", &Bodies.NameArray.NumElements});
+			Accessors.push_back({"FNameEntry", "Index", "GetIndex", &Bodies.NameArray.FNameEntry.Index});
+		}
+		else
+		{
+			Accessors.push_back({"FNamePool", "MaxChunkIndex", "GetMaxChunkIndex", &Bodies.NamePool.MaxChunkIndex});
+			Accessors.push_back({"FNamePool", "ByteCursor", "GetByteCursor", &Bodies.NamePool.ByteCursor});
+			Accessors.push_back({"FNameEntry", "Header", "GetHeader", &Bodies.NamePool.FNameEntry.Header});
+		}
+
+		if (MD7::Globals::GLayouts.ObjectsLayout->GetType() == EObjectsType::Array)
+		{
+			Accessors.push_back({"TUObjectArray", "Objects", "GetObjects", &Bodies.FixedObjects.Objects});
+			Accessors.push_back({"TUObjectArray", "NumElements", "GetNumElements", &Bodies.FixedObjects.NumObjects});
+			Accessors.push_back({"TUObjectArray", "MaxElements", "GetMaxElements", &Bodies.FixedObjects.MaxObjects});
+			Accessors.push_back({"FUObjectItem", "Object", "GetObject", &Bodies.FixedObjects.FUObjectItem.Object});
+		}
+		else
+		{
+			Accessors.push_back({"TUObjectArray", "Objects", "GetObjects", &Bodies.ChunkedObjects.Objects});
+			Accessors.push_back({"TUObjectArray", "NumElements", "GetNumElements", &Bodies.ChunkedObjects.NumElements});
+			Accessors.push_back({"TUObjectArray", "MaxElements", "GetMaxElements", &Bodies.ChunkedObjects.MaxElements});
+			Accessors.push_back({"TUObjectArray", "MaxChunks", "GetMaxChunks", &Bodies.ChunkedObjects.MaxChunks});
+			Accessors.push_back({"TUObjectArray", "NumChunks", "GetNumChunks", &Bodies.ChunkedObjects.NumChunks});
+			Accessors.push_back({"FUObjectItem", "Object", "GetObject", &Bodies.ChunkedObjects.FUObjectItem.Object});
+		}
+
+		return Accessors;
+	}
+
+	const FEngineFieldAccessor* FindEngineFieldAccessor(const std::string& StructName, const std::string& MemberName)
+	{
+		for (const FEngineFieldAccessor& Accessor : GetEngineFieldAccessors())
+		{
+			if (StructName == Accessor.StructName && MemberName == Accessor.MemberName)
+				return &Accessor;
+		}
+
+		return nullptr;
+	}
+
+	bool HasEngineFieldAccessors(const std::string& StructName, const MemberManager& Members)
+	{
+		for (const PropertyWrapper& Member : Members.IterateMembers())
+		{
+			if (!Member.IsStatic() && FindEngineFieldAccessor(StructName, Member.GetName()))
+				return true;
+		}
+
+		return false;
+	}
+
+	/// @brief Indents a function body, braces included, by one tab for a definition inside a class.
+	std::string IndentBody(const std::string& Body)
+	{
+		std::string Out = "\t";
+
+		for (size_t i = 0; i < Body.size(); i++)
+		{
+			Out += Body[i];
+
+			if (Body[i] == '\n' && i + 1 < Body.size() && Body[i + 1] != '\n')
+				Out += '\t';
+		}
+
+		if (Out.back() != '\n')
+			Out += '\n';
+
+		return Out;
+	}
+
+	/// @brief The getter, and setter where the SDK writes the field, of every member of @p StructName with a hook.
+	std::string GenerateEngineFieldAccessorFunctions(const std::string& StructName, const MemberManager& Members)
+	{
+		std::string Out;
+
+		for (const PropertyWrapper& Member : Members.IterateMembers())
+		{
+			if (Member.IsStatic())
+				continue;
+
+			const FEngineFieldAccessor* Accessor = FindEngineFieldAccessor(StructName, Member.GetName());
+
+			if (!Accessor)
+				continue;
+
+			const std::string& Name = Member.GetName();
+
+			// An item's object is passed through the long-standing per-object hook unless a getter body replaces it.
+			const std::string DefaultGetter = (StructName == "FUObjectItem" && Name == "Object") ? fmt::format("{{\n\treturn DecryptionUtils::DecryptFObjectItemEntry({});\n}}", Name)
+			                                                                                     : fmt::format("{{\n\treturn {};\n}}", Name);
+
+			Out += fmt::format("\tinline decltype({0}) {1}() const\n{2}", Name, Accessor->GetterName, IndentBody(Accessor->GetterBody->empty() ? DefaultGetter : *Accessor->GetterBody));
+
+			if (Accessor->SetterName)
+			{
+				const std::string DefaultSetter = fmt::format("{{\n\t{} = Value;\n}}", Name);
+				Out += fmt::format("\tinline void {1}(decltype({0}) Value)\n{2}", Name, Accessor->SetterName, IndentBody(Accessor->SetterBody->empty() ? DefaultSetter : *Accessor->SetterBody));
+			}
+		}
+
+		return Out;
 	}
 }
 
@@ -109,7 +269,7 @@ std::string CppGenerator::GenerateBytePadding(const int32 Offset, const int32 Pa
 
 std::string CppGenerator::GenerateBitPadding(uint8 UnderlayingSizeBytes, const uint8 PrevBitPropertyEndBit, const int32 Offset, const int32 PadSize, std::string&& Reason)
 {
-	return MakeMemberString(GetTypeFromSize(UnderlayingSizeBytes), fmt::format("BitPad_{:X}_{:X} : {:d}", Offset, PrevBitPropertyEndBit, PadSize), fmt::format("0x{:04X}(0x{:04X})({})", Offset, UnderlayingSizeBytes, std::move(Reason)));
+	return MakeMemberString(CppGeneratorUtils::GetTypeFromSize(UnderlayingSizeBytes), fmt::format("BitPad_{:X}_{:X} : {:d}", Offset, PrevBitPropertyEndBit, PadSize), fmt::format("0x{:04X}(0x{:04X})({})", Offset, UnderlayingSizeBytes, std::move(Reason)));
 }
 
 std::string CppGenerator::GenerateMembers(const StructWrapper& Struct, const MemberManager& Members, int32 SuperSize, int32 SuperLastMemberEnd, int32 SuperAlign, int32 PackageIndex)
@@ -153,6 +313,9 @@ std::string CppGenerator::GenerateMembers(const StructWrapper& Struct, const Mem
 	uint8 PrevBitPropertySize           = 0x1;
 	int32 PrevBitPropertyOffset         = 0x0;
 	uint64 PrevNumBitsInUnderlayingType = 0x8;
+
+	const std::string AccessorStructName = GetStructPrefixedName(Struct);
+	bool bInPrivateSection               = false;
 
 	// const int32 SuperTrailingPaddingSize = SuperSize - SuperLastMemberEnd;
 	// bool bIsFirstSizedMember = true;
@@ -228,6 +391,15 @@ std::string CppGenerator::GenerateMembers(const StructWrapper& Struct, const Mem
 			MemberName += (" = " + Member.GetDefaultValue());
 
 		const bool bAllowForConstPtrMembers = Struct.IsFunction();
+
+		// Hooked fields may hold encoded values, so only their getters are public.
+		const bool bIsAccessorMember = !Member.IsStatic() && !Member.IsZeroSizedMember() && CppGeneratorUtils::FindEngineFieldAccessor(AccessorStructName, Member.GetName());
+
+		if (bIsAccessorMember != bInPrivateSection)
+		{
+			OutMembers        += bIsAccessorMember ? "\nprivate:\n" : "\npublic:\n";
+			bInPrivateSection  = bIsAccessorMember;
+		}
 
 		/* using directives */
 		if (Member.IsZeroSizedMember()) [[unlikely]]
@@ -462,8 +634,8 @@ std::string CppGenerator::GenerateSingleFunction(const FunctionWrapper& Func, co
 	                                                 ParamStructName);
 
 	constexpr const char* StoreFunctionFlagsString = R"(
-	auto Flgs = Func->FunctionFlags;
-	Func->FunctionFlags |= 0x400;
+	auto Flgs = Func->GetFunctionFlags();
+	Func->SetFunctionFlags(Flgs | EFunctionFlags::Native);
 )";
 
 	std::string ParamDescriptionCommentString = "// Parameters:\n";
@@ -534,7 +706,7 @@ std::string CppGenerator::GenerateSingleFunction(const FunctionWrapper& Func, co
 
 	constexpr const char* RestoreFunctionFlagsString = R"(
 
-	Func->FunctionFlags = Flgs;)";
+	Func->SetFunctionFlags(Flgs);)";
 
 	std::string ReturnValueString = fmt::format(R"(
 
@@ -585,8 +757,8 @@ std::string CppGenerator::GenerateSingleFunction(const FunctionWrapper& Func, co
 	                                                 StructName,
 	                                                 FuncInfo.FuncNameWithParams,
 	                                                 bIsConstFunc ? " const" : "",
-	                                                 Func.IsStatic() ? "StaticClass()" : Func.IsInInterface() ? "AsUObject()->Class"
-	                                                                                                          : "Class",
+	                                                 Func.IsStatic() ? "StaticClass()" : Func.IsInInterface() ? "AsUObject()->GetClass()"
+	                                                                                                          : "UObject::GetClass()",
 	                                                 !CppSettings.XORString.empty() ? fmt::format("{}(\"{}\")", CppSettings.XORString, FixedOuterName) : fmt::format("\"{}\"", FixedOuterName),
 	                                                 !CppSettings.XORString.empty() ? fmt::format("{}(\"{}\")", CppSettings.XORString, FixedFunctionName) : fmt::format("\"{}\"", FixedFunctionName),
 	                                                 bHasParams ? ParamVarCreationString : "",
@@ -919,6 +1091,12 @@ void CppGenerator::GenerateStruct(const StructWrapper& Struct, StreamType& Struc
 	const bool bHasFunctions         = (Members.HasFunctions() && !Struct.IsFunction()) || bHasStaticClass;
 	const bool bShouldAddConstructor = !bIsUnion && !Members.HasPredefinedConstructor();
 
+	const bool bHasEngineFieldAccessors = !Struct.IsFunction() && CppGeneratorUtils::HasEngineFieldAccessors(UniqueName, Members);
+
+	// Lets the layout assertions below reach the private hooked fields.
+	if (bHasEngineFieldAccessors)
+		StructFile << "\ttemplate<typename> friend struct TLayoutAsserts;\n\n";
+
 	if (bHasMembers || bHasFunctions || bShouldAddConstructor)
 		StructFile << "public:\n";
 
@@ -931,8 +1109,16 @@ void CppGenerator::GenerateStruct(const StructWrapper& Struct, StreamType& Struc
 	{
 		StructFile << GenerateMembers(Struct, Members, EffectiveSuperSize, SuperLastMemberEnd, SuperAlignment, PackageIndex);
 
-		if (bHasFunctions)
+		if (bHasFunctions || bHasEngineFieldAccessors)
 			StructFile << "\npublic:\n";
+	}
+
+	if (bHasEngineFieldAccessors)
+	{
+		StructFile << CppGeneratorUtils::GenerateEngineFieldAccessorFunctions(UniqueName, Members);
+
+		if (bHasFunctions)
+			StructFile << '\n';
 	}
 
 	if (bHasFunctions)
@@ -958,9 +1144,14 @@ void CppGenerator::GenerateStruct(const StructWrapper& Struct, StreamType& Struc
 		StructFile << "#if defined(__clang__) || defined(__GNUC__)\n"
 		              "#pragma GCC diagnostic push\n"
 		              "#pragma GCC diagnostic ignored \"-Winvalid-offsetof\"\n"
-		              "#endif\n"
-		           << AssertionMacroName << ";\n"
-		           << "#if defined(__clang__) || defined(__GNUC__)\n"
+		              "#endif\n";
+
+		if (bHasEngineFieldAccessors)
+			StructFile << "template<> struct TLayoutAsserts<" << UniqueName << "> { " << AssertionMacroName << "; };\n";
+		else
+			StructFile << AssertionMacroName << ";\n";
+
+		StructFile << "#if defined(__clang__) || defined(__GNUC__)\n"
 		              "#pragma GCC diagnostic pop\n"
 		              "#endif\n";
 
@@ -969,6 +1160,11 @@ void CppGenerator::GenerateStruct(const StructWrapper& Struct, StreamType& Struc
 	}
 
 	const char* AssertionNewLineStr = MD7::Globals::GSettings.Debug.bGenerateAssertionFile ? " \\\n" : "\n";
+
+	const bool bWrapInlineAssertions = bHasEngineFieldAccessors && !bIsTemplatedType && !MD7::Globals::GSettings.Debug.bGenerateAssertionFile && (MD7::Globals::GSettings.Debug.bGenerateInlineAssertionsForStructSize || MD7::Globals::GSettings.Debug.bGenerateInlineAssertionsForStructMembers);
+
+	if (bWrapInlineAssertions)
+		AssertionFile << "template<> struct TLayoutAsserts<" << UniqueName << ">\n{\n";
 
 	if (MD7::Globals::GSettings.Debug.bGenerateInlineAssertionsForStructSize || MD7::Globals::GSettings.Debug.bGenerateAssertionFile)
 	{
@@ -1017,6 +1213,9 @@ void CppGenerator::GenerateStruct(const StructWrapper& Struct, StreamType& Struc
 			                 "#endif\n";
 		}
 	}
+
+	if (bWrapInlineAssertions)
+		AssertionFile << "};\n";
 
 	if (MD7::Globals::GSettings.Debug.bGenerateAssertionFile)
 	{
@@ -1307,7 +1506,7 @@ std::string CppGenerator::GetMemberTypeStringWithoutConst(UEProperty Member, int
 	}
 	else if (Flags & EClassCastFlags::BoolProperty)
 	{
-		return Member.Cast<UEBoolProperty>().IsNativeBool() ? "bool" : GetTypeFromSize(Member.GetSize());
+		return Member.Cast<UEBoolProperty>().IsNativeBool() ? "bool" : CppGeneratorUtils::GetTypeFromSize(Member.GetSize());
 	}
 	else if (Flags & EClassCastFlags::StructProperty)
 	{
@@ -2255,7 +2454,7 @@ namespace
 		if (!Host::IsReadable(reinterpret_cast<uintptr_t>(Object), sizeof(SDK::UObject)))
 			return false;
 
-		return Host::IsReadable(reinterpret_cast<uintptr_t>(Object->Class), sizeof(SDK::UObject));
+		return Host::IsReadable(reinterpret_cast<uintptr_t>(Object->GetClass()), sizeof(SDK::UObject));
 	}
 
 	// True if Struct can be read far enough to reach SuperStruct.
@@ -2364,7 +2563,7 @@ namespace
 		Check(SDK::InSDKUtils::GetObjectByIndex(Num + 1000) == nullptr, "GetObjectByIndex(out of range) is null");
 
 		for (SDK::UObject* Object : OutSample)
-			Info("[%02d] %s", Object->Index, Object->GetFullName().c_str());
+			Info("[%02d] %s", Object->GetIndex(), Object->GetFullName().c_str());
 	}
 
 	void CheckNames(const std::vector<SDK::UObject*>& Sample)
@@ -2421,7 +2620,7 @@ namespace
 			const bool bOk = Host::RunGuarded([&]
 			{
 				ViaObject = Object->GetName();
-				ViaIndex  = TrimToLeafName(SDK::InSDKUtils::GetNameByIndex(Object->Name.ComparisonIndex));
+				ViaIndex  = TrimToLeafName(SDK::InSDKUtils::GetNameByIndex(Object->Name.GetComparisonIndex()));
 			});
 
 			if (!bOk)
@@ -2433,7 +2632,7 @@ namespace
 			if (!ViaIndex.empty() && ViaIndex == ViaObject)
 				Agree++;
 			else
-				Info("Mismatch: Object \"%s\" vs Index %d -> \"%s\"", ViaObject.c_str(), Object->Name.ComparisonIndex, ViaIndex.c_str());
+				Info("Mismatch: Object \"%s\" vs Index %d -> \"%s\"", ViaObject.c_str(), Object->Name.GetComparisonIndex(), ViaIndex.c_str());
 		}
 
 		if (Faulted > 0)
@@ -2493,7 +2692,7 @@ namespace
 				break;
 			}
 
-			Current = Current->SuperStruct;
+			Current = Current->GetSuperStruct();
 			Depth++;
 		}
 
@@ -2524,7 +2723,7 @@ namespace
 			// Every chain should end at a package with a null Outer.
 			while (Depth < 32)
 			{
-				SDK::UObject* Outer = Current->Outer;
+				SDK::UObject* Outer = Current->GetOuter();
 
 				if (!Outer)
 				{
@@ -2651,7 +2850,7 @@ namespace
 		SDK::UClass* MathLibrary = SDK::UObject::FindClassFast("KismetMathLibrary");
 		SDK::UFunction* AddIntInt = SDK::UObject::FindObjectFast<SDK::UFunction>("Add_IntInt", SDK::EClassCastFlags::Function);
 
-		if (!IsPlausibleStruct(MathLibrary) || !IsPlausibleStruct(AddIntInt) || AddIntInt->Outer != MathLibrary)
+		if (!IsPlausibleStruct(MathLibrary) || !IsPlausibleStruct(AddIntInt) || AddIntInt->GetOuter() != MathLibrary)
 		{
 			Info("KismetMathLibrary.Add_IntInt not found, skipping the ProcessEvent call");
 			return;
@@ -2660,10 +2859,10 @@ namespace
 		// The layout is fixed, so the call needs no reflection.
 		struct FAddIntIntParms { int32_t A; int32_t B; int32_t ReturnValue; };
 
-		if (!Check(AddIntInt->Size == static_cast<int32_t>(sizeof(FAddIntIntParms)), "Add_IntInt takes (int32, int32) -> int32", "ParmsSize=%d", AddIntInt->Size))
+		if (!Check(AddIntInt->GetSize() == static_cast<int32_t>(sizeof(FAddIntIntParms)), "Add_IntInt takes (int32, int32) -> int32", "ParmsSize=%d", AddIntInt->GetSize()))
 			return;
 
-		SDK::UObject* Cdo = MathLibrary->ClassDefaultObject;
+		SDK::UObject* Cdo = MathLibrary->GetClassDefaultObject();
 
 		if (!Check(IsPlausibleObject(Cdo), "KismetMathLibrary has a default object", "0x%" PRIxPTR, reinterpret_cast<uintptr_t>(Cdo)))
 			return;
@@ -4983,6 +5182,8 @@ void CppGenerator::InitPredefinedMembers()
 
 void CppGenerator::InitPredefinedFunctions()
 {
+	const std::string CastFlagsCheckBody = "{\n\treturn (GetClass()->GetCastFlags() & TypeFlags);\n}";
+
 	static auto SortFunctions = [](std::vector<PredefinedFunction>& Functions) -> void
 	{
 		std::sort(Functions.begin(), Functions.end(), ComparePredefinedFunctions);
@@ -5115,16 +5316,16 @@ void CppGenerator::InitPredefinedFunctions()
 	            .NameWithParams = "GetFullName()",
 	            .Body =
 	                R"({
-	if (reinterpret_cast<uintptr_t>(this) != 0 && Class)
+	if (reinterpret_cast<uintptr_t>(this) != 0 && GetClass())
 	{
 		std::string Temp;
 
-		for (UObject* NextOuter = Outer; NextOuter; NextOuter = NextOuter->Outer)
+		for (UObject* NextOuter = GetOuter(); NextOuter; NextOuter = NextOuter->GetOuter())
 		{
 			Temp = NextOuter->GetName() + "." + Temp;
 		}
 
-		std::string Name = Class->GetName();
+		std::string Name = GetClass()->GetName();
 		Name += " ";
 		Name += Temp;
 		Name += GetName();
@@ -5144,7 +5345,7 @@ void CppGenerator::InitPredefinedFunctions()
 	            .NameWithParams = "IsA(const class UClass* TypeClass)",
 	            .Body =
 	                R"({
-	return Class->IsSubclassOf(TypeClass);
+	return GetClass()->IsSubclassOf(TypeClass);
 })",
 	            .bIsStatic     = false,
 	            .bIsConst      = true,
@@ -5156,7 +5357,7 @@ void CppGenerator::InitPredefinedFunctions()
 	            .NameWithParams = "IsA(const class FName& ClassName)",
 	            .Body =
 	                R"({
-	return Class->IsSubclassOf(ClassName);
+	return GetClass()->IsSubclassOf(ClassName);
 })",
 	            .bIsStatic     = false,
 	            .bIsConst      = true,
@@ -5166,10 +5367,7 @@ void CppGenerator::InitPredefinedFunctions()
 	            .CustomComment  = "Checks a UObjects' type by TypeFlags",
 	            .ReturnType     = "bool",
 	            .NameWithParams = "IsA(EClassCastFlags TypeFlags)",
-	            .Body =
-	                R"({
-	return (Class->CastFlags & TypeFlags);
-})",
+	            .Body           = CastFlagsCheckBody,
 	            .bIsStatic     = false,
 	            .bIsConst      = true,
 	            .bIsBodyInline = false,
@@ -5178,10 +5376,7 @@ void CppGenerator::InitPredefinedFunctions()
 	            .CustomComment  = "Checks Class->FunctionFlags for TypeFlags",
 	            .ReturnType     = "bool",
 	            .NameWithParams = "HasTypeFlag(EClassCastFlags TypeFlags)",
-	            .Body =
-	                R"({
-	return (Class->CastFlags & TypeFlags);
-})",
+	            .Body           = CastFlagsCheckBody,
 	            .bIsStatic     = false,
 	            .bIsConst      = true,
 	            .bIsBodyInline = false,
@@ -5192,7 +5387,7 @@ void CppGenerator::InitPredefinedFunctions()
 	            .NameWithParams = "IsDefaultObject()",
 	            .Body =
 	                R"({
-	return (Flags & EObjectFlags::ClassDefaultObject);
+	return (GetFlags() & EObjectFlags::ClassDefaultObject);
 })",
 	            .bIsStatic     = false,
 	            .bIsConst      = true,
@@ -5224,7 +5419,7 @@ void CppGenerator::InitPredefinedFunctions()
 	if (!Base)
 		return false;
 
-	for (const UStruct* Struct = this; Struct; Struct = Struct->SuperStruct)
+	for (const UStruct* Struct = this; Struct; Struct = Struct->GetSuperStruct())
 	{
 		if (Struct == Base)
 			return true;
@@ -5265,7 +5460,7 @@ void CppGenerator::InitPredefinedFunctions()
 	if (BaseClassName.IsNone())
 		return false;
 
-	for (const UStruct* Struct = this; Struct; Struct = Struct->SuperStruct)
+	for (const UStruct* Struct = this; Struct; Struct = Struct->GetSuperStruct())
 	{
 		if (Struct->Name == BaseClassName)
 			return true;
@@ -5290,12 +5485,12 @@ void CppGenerator::InitPredefinedFunctions()
 	            .NameWithParams = "GetFunction(const char* ClassName, const char* FuncName)",
 	            .Body =
 	                R"({
-	for(const UStruct* Clss = this; Clss; Clss = Clss->SuperStruct)
+	for(const UStruct* Clss = this; Clss; Clss = Clss->GetSuperStruct())
 	{
 		if (Clss->GetName() != ClassName)
 			continue;
 			
-		for (UField* Field = Clss->Children; Field; Field = Field->Next)
+		for (UField* Field = Clss->GetChildren(); Field; Field = Field->Next)
 		{
 			if(Field->HasTypeFlag(EClassCastFlags::Function) && Field->GetName() == FuncName)
 				return static_cast<class UFunction*>(Field);
@@ -5315,12 +5510,12 @@ void CppGenerator::InitPredefinedFunctions()
 	            .NameWithParams = "GetFunction(const FName& ClassName, const FName& FuncName)",
 	            .Body =
 	                R"({
-	for (const UStruct* Clss = this; Clss; Clss = Clss->SuperStruct)
+	for (const UStruct* Clss = this; Clss; Clss = Clss->GetSuperStruct())
 	{
 		if (Clss->Name != ClassName)
 			continue;
 
-		for (UField* Field = Clss->Children; Field; Field = Field->Next)
+		for (UField* Field = Clss->GetChildren(); Field; Field = Field->Next)
 		{
 			if (Field->HasTypeFlag(EClassCastFlags::Function) && Field->Name == FuncName)
 				return static_cast<class UFunction*>(Field);
@@ -5340,9 +5535,9 @@ void CppGenerator::InitPredefinedFunctions()
 	            .NameWithParams = "GetFunction(const FName& FuncName)",
 	            .Body =
 	                R"({
-	for (const UStruct* Clss = this; Clss; Clss = Clss->SuperStruct)
+	for (const UStruct* Clss = this; Clss; Clss = Clss->GetSuperStruct())
 	{
-		for (UField* Field = Clss->Children; Field; Field = Field->Next)
+		for (UField* Field = Clss->GetChildren(); Field; Field = Field->Next)
 		{
 			if (Field->HasTypeFlag(EClassCastFlags::Function) && Field->Name == FuncName)
 				return static_cast<class UFunction*>(Field);
@@ -6586,6 +6781,10 @@ class UScriptStruct;
 class FName;
 class TUObjectArray;
 struct FUObjectItem;
+
+// Specialized per type that keeps hooked fields private, so its layout assertions may name them.
+template<typename T>
+struct TLayoutAsserts;
 )";
 
 	/* use namespace of UnrealContainers */
@@ -7083,7 +7282,7 @@ std::string InSDKUtils::DecodeNameString(const void* Data, int32 NumChars, int32
 		   carries the wide flag in its low bit. */
 		const std::string WideTest = NameLayout->FNameEntry.WideMask == -1
 		                                 ? "false /* this game uses a custom wide-name predicate: supply it here */"
-		                                 : fmt::format("(Entry->Index & 0x{:X}) != 0", NameLayout->FNameEntry.WideMask);
+		                                 : fmt::format("(Entry->GetIndex() & 0x{:X}) != 0", NameLayout->FNameEntry.WideMask);
 
 		/* Entries here are NUL-terminated with no stored length, so the only way to bound a read is
 		   to stop at the first NUL - DecodeNameString already does that, reading Entry->String one
@@ -7148,7 +7347,7 @@ std::string InSDKUtils::DecodeNameString(const void* Data, int32 NumChars, int32
 {}}}
 )",
 		                                        /* An index past the live count would read a chunk slot that was never set. */
-		                                        NameLayout->NumElements != -1 ? " || Index >= Names->NumElements" : "",
+		                                        NameLayout->NumElements != -1 ? " || Index >= Names->GetNumElements()" : "",
 		                                        WideTest,
 		                                        EntryBody);
 	}
@@ -7161,12 +7360,12 @@ std::string InSDKUtils::DecodeNameString(const void* Data, int32 NumChars, int32
 		const std::string LengthExpr = NameLayout->FNameEntry.LengthShift == -1
 		                                   ? "0 /* this game uses a custom length extractor: supply it here */"
 		                                   : (NameLayout->FNameEntry.LengthMask == -1
-		                                          ? fmt::format("Entry->Header >> 0x{:X}", NameLayout->FNameEntry.LengthShift)
-		                                          : fmt::format("(Entry->Header >> 0x{:X}) & 0x{:X}", NameLayout->FNameEntry.LengthShift, NameLayout->FNameEntry.LengthMask));
+		                                          ? fmt::format("Entry->GetHeader() >> 0x{:X}", NameLayout->FNameEntry.LengthShift)
+		                                          : fmt::format("(Entry->GetHeader() >> 0x{:X}) & 0x{:X}", NameLayout->FNameEntry.LengthShift, NameLayout->FNameEntry.LengthMask));
 
 		const std::string WideTest = NameLayout->FNameEntry.WideMask == -1
 		                                 ? "false /* this game uses a custom wide-name predicate: supply it here */"
-		                                 : fmt::format("(Entry->Header & 0x{:X}) != 0", NameLayout->FNameEntry.WideMask);
+		                                 : fmt::format("(Entry->GetHeader() & 0x{:X}) != 0", NameLayout->FNameEntry.WideMask);
 
 		const std::string OutlineNumberBlock =
 		    !InternalSettings::bUseOutlineNumberName
@@ -7200,7 +7399,7 @@ std::string InSDKUtils::DecodeNameString(const void* Data, int32 NumChars, int32
 		const bool bHasCurrentBlock       = NameLayout->MaxChunkIndex != -1 && NameLayout->MaxChunkIndex + static_cast<int32>(2 * sizeof(int32)) == NameLayout->Blocks;
 		const std::string BlockBoundCheck = bHasCurrentBlock ? R"(
 	/* Blocks past the allocator's current one were never handed out. */
-	if (ChunkIdx > Names->MaxChunkIndex)
+	if (ChunkIdx > Names->GetMaxChunkIndex())
 		return "";
 )"
 		                                                     : "";
@@ -7331,7 +7530,7 @@ std::string BasicFilesImplUtils::GetObjectName(class UClass* Class)
 
 int32 BasicFilesImplUtils::GetObjectIndex(class UClass* Class)
 {
-	return Class->Index;
+	return Class->GetIndex();
 }
 )";
 
@@ -7344,8 +7543,8 @@ uint64 BasicFilesImplUtils::GetObjFNameAsUInt64(class UClass* Class)
 }}
 )",
 	                        InternalSettings::bUseOutlineNumberName
-	                            ? "static_cast<uint32>(Class->Name.ComparisonIndex)"
-	                            : "(static_cast<uint64>(static_cast<uint32>(Class->Name.Number)) << 32) | static_cast<uint32>(Class->Name.ComparisonIndex)");
+	                            ? "static_cast<uint32>(Class->Name.GetComparisonIndex())"
+	                            : "(static_cast<uint64>(static_cast<uint32>(Class->Name.GetNumber())) << 32) | static_cast<uint32>(Class->Name.GetComparisonIndex())");
 
 	BasicCpp << R"(
 class UObject* BasicFilesImplUtils::GetObjectByIndex(int32 Index)
@@ -7388,7 +7587,7 @@ FName BasicFilesImplUtils::StringToName(const TCHAR* Name)
 UObject* BasicFilesImplUtils::GetDefaultObjectImpl(UClass* Class)
 {
 	if (Class)
-		return Class->ClassDefaultObject;
+		return Class->GetClassDefaultObject();
 
 	return nullptr;
 }
@@ -7519,8 +7718,8 @@ ClassType* GetDefaultObjImpl()
 }
 )";
 
-	/* Members shared by both FUObjectItem layouts: the serial number weak pointers are checked against,
-	   and GetObject(), since the Object field can hold the object encrypted or encoded. */
+	/* Members shared by both FUObjectItem layouts: the serial number weak pointers are checked against.
+	   GetObject() is the Object field's accessor. */
 	auto AddObjectItemExtras = [](PredefinedStruct& FUObjectItem)
 	{
 		const int32 SerialNumber = MD7::Globals::GInSDKOffsets.FUObjectItem.SerialNumber;
@@ -7540,18 +7739,6 @@ ClassType* GetDefaultObjImpl()
 			    .bIsBitField       = false,
 			    .BitIndex          = 0xFF});
 		}
-
-		const std::string& GetObjectBody = MD7::Globals::GSettings.CppGenerator.InSDKUtils.ObjectItemGetObjectFuncBody;
-
-		FUObjectItem.Functions.push_back(PredefinedFunction{
-		    .CustomComment  = "",
-		    .ReturnType     = "inline class UObject*",
-		    .NameWithParams = "GetObject()",
-		    .Body           = GetObjectBody.empty() ? "{\n\treturn DecryptionUtils::DecryptFObjectItemEntry(Object);\n}\n" : GetObjectBody,
-		    .bIsStatic      = false,
-		    .bIsConst       = true,
-		    .bIsBodyInline  = true,
-		    .bIsCtor        = false});
 	};
 
 	if (MD7::Globals::GLayouts.ObjectsLayout->GetType() == EObjectsType::Array)
@@ -7651,7 +7838,7 @@ ClassType* GetDefaultObjImpl()
 			    .NameWithParams = "Max()",
 			    .Body =
 			        R"({
-	return MaxElements;
+	return GetMaxElements();
 }
 )",
 			    .bIsStatic     = false,
@@ -7666,21 +7853,7 @@ ClassType* GetDefaultObjImpl()
 		    .NameWithParams = "Num()",
 		    .Body =
 		        R"({
-	return NumElements;
-}
-)",
-		    .bIsStatic     = false,
-		    .bIsConst      = true,
-		    .bIsBodyInline = true,
-		    .bIsCtor       = false});
-
-		TUObjectArray.Functions.push_back(PredefinedFunction{
-		    .CustomComment  = "",
-		    .ReturnType     = "FUObjectItem*",
-		    .NameWithParams = "GetObjects()",
-		    .Body =
-		        R"({
-	return Objects;
+	return GetNumElements();
 }
 )",
 		    .bIsStatic     = false,
@@ -7804,7 +7977,7 @@ ClassType* GetDefaultObjImpl()
 		    .NameWithParams = "Num()",
 		    .Body =
 		        R"({
-	return NumElements;
+	return GetNumElements();
 }
 )",
 		    .bIsStatic     = false,
@@ -7820,7 +7993,7 @@ ClassType* GetDefaultObjImpl()
 			    .NameWithParams = "Max()",
 			    .Body =
 			        R"({
-	return MaxElements;
+	return GetMaxElements();
 }
 )",
 			    .bIsStatic     = false,
@@ -7828,20 +8001,6 @@ ClassType* GetDefaultObjImpl()
 			    .bIsBodyInline = true,
 			    .bIsCtor       = false});
 		}
-
-		TUObjectArray.Functions.push_back(PredefinedFunction{
-		    .CustomComment  = "",
-		    .ReturnType     = "FUObjectItem**",
-		    .NameWithParams = "GetObjects()",
-		    .Body =
-		        R"({
-	return Objects;
-}
-)",
-		    .bIsStatic     = false,
-		    .bIsConst      = true,
-		    .bIsBodyInline = true,
-		    .bIsCtor       = false});
 
 		SortMembers(TUObjectArray.Properties);
 		GenerateStruct(&TUObjectArray, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
@@ -7952,7 +8111,7 @@ ClassType* GetDefaultObjImpl()
 			    .NameWithParams = "Num()",
 			    .Body =
 			        R"({
-	return NumElements;
+	return GetNumElements();
 }
 )",
 			    .bIsStatic     = false,
@@ -8106,7 +8265,7 @@ ClassType* GetDefaultObjImpl()
 			    .NameWithParams = "NumBlocks()",
 			    .Body =
 			        R"({
-	return MaxChunkIndex + 1;
+	return GetMaxChunkIndex() + 1;
 }
 )",
 			    .bIsStatic     = false,
@@ -8309,8 +8468,8 @@ ClassType* GetDefaultObjImpl()
 	return !{}{};
 }}
 )",
-	                            InternalSettings::bUseCasePreservingName ? "DisplayIndex" : "ComparisonIndex",
-	                            !InternalSettings::bUseOutlineNumberName ? "&& !Number" : ""),
+	                            InternalSettings::bUseCasePreservingName ? "DisplayIndex" : "GetComparisonIndex()",
+	                            !InternalSettings::bUseOutlineNumberName ? " && !GetNumber()" : ""),
 	            .bIsStatic     = false,
 	            .bIsConst      = true,
 	            .bIsBodyInline = true,
@@ -8324,7 +8483,7 @@ ClassType* GetDefaultObjImpl()
 	return {};
 }}
 )",
-	                            InternalSettings::bUseCasePreservingName ? "DisplayIndex" : "ComparisonIndex"),
+	                            InternalSettings::bUseCasePreservingName ? "DisplayIndex" : "GetComparisonIndex()"),
 	            .bIsStatic     = false,
 	            .bIsConst      = true,
 	            .bIsBodyInline = true,
@@ -8355,9 +8514,9 @@ ClassType* GetDefaultObjImpl()
 	            .NameWithParams = "operator==(const FName& Other)",
 	            .Body =
 	                fmt::format(R"({{
-	return ComparisonIndex == Other.ComparisonIndex{};
+	return GetComparisonIndex() == Other.GetComparisonIndex(){};
 }})",
-	                            !InternalSettings::bUseOutlineNumberName ? " && Number == Other.Number" : ""),
+	                            !InternalSettings::bUseOutlineNumberName ? " && GetNumber() == Other.GetNumber()" : ""),
 	            .bIsStatic     = false,
 	            .bIsConst      = true,
 	            .bIsBodyInline = true,
@@ -8368,9 +8527,9 @@ ClassType* GetDefaultObjImpl()
 	            .NameWithParams = "operator!=(const FName& Other)",
 	            .Body =
 	                fmt::format(R"({{
-	return ComparisonIndex != Other.ComparisonIndex{};
+	return GetComparisonIndex() != Other.GetComparisonIndex(){};
 }})",
-	                            !InternalSettings::bUseOutlineNumberName ? " || Number != Other.Number" : ""),
+	                            !InternalSettings::bUseOutlineNumberName ? " || GetNumber() != Other.GetNumber()" : ""),
 	            .bIsStatic     = false,
 	            .bIsConst      = true,
 	            .bIsBodyInline = true,
@@ -8690,7 +8849,7 @@ namespace FTextImpl
 	if (!Other)
 		return Get() == nullptr;
 
-	return ObjectIndex == Other->Index;
+	return ObjectIndex == Other->GetIndex();
 })",
 	            .bIsStatic     = false,
 	            .bIsConst      = true,

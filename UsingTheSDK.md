@@ -40,8 +40,8 @@ The remaining five follow the layout recorded at dump time:
 | `GetGNames` | adds `Offsets::GNames` to the image base, dereferencing it when the dumper found a pointer rather than the container itself |
 | `GetGObjects` | adds `Offsets::GObjects` to the image base, dereferencing it when the dumper found a pointer rather than the container itself |
 | `GetObjectItemByIndex` | gets the `FUObjectItem` at an index from `FFixedUObjectArray` or `FChunkedUObjectArray`, or `nullptr` when the index is out of range |
-| `GetObjectByIndex` | returns that item's `FUObjectItem::GetObject()`, which reads the `Object` field through `DecryptionUtils::DecryptFObjectItemEntry` |
-| `GetNameByIndex` | decodes a legacy `TNameEntryArray` entry or an `FNamePool` entry; returns an empty string for an index past the array's element count, or in a pool block that was never allocated, whenever the dumper located that count |
+| `GetObjectByIndex` | returns that item's `FUObjectItem::GetObject()`, the getter of its `Object` field, which by default passes it through `DecryptionUtils::DecryptFObjectItemEntry` |
+| `GetNameByIndex` | decodes a legacy `TNameEntryArray` entry or an `FNamePool` entry; returns an empty string for an index past the array's element count, or in a pool block that was never allocated, whenever the dumper located that count. `Index` is the decoded comparison index, as `FName::GetComparisonIndex()` returns it |
 
 A game that resolves these differently can be
 accommodated by manually editing those functions.
@@ -80,10 +80,55 @@ real examples.
 
 `DecryptFObjectItemEntry` only sees the `Object` field. When a game spreads the object pointer
 across the item instead (for example high bits in one field and low bits in another), replace
-`FUObjectItem::GetObject()` as a whole with `Settings.CppGenerator.InSDKUtils.ObjectItemGetObjectFuncBody`;
-the body runs as a member of the item, so it reads its fields through `this`.
+`FUObjectItem::GetObject()` as a whole with `Settings.CppGenerator.EngineFieldAccessors.<Fixed|Chunked>Objects.FUObjectItem.Object`
+(see 2.3).
 
-### 2.3 Overriding a default permanently
+### 2.3 Engine fields behind getters
+
+Every engine field that has a decryption hook in `FDecryptCallbacks` is generated as a `private`
+member, so it is read only through an inline getter. By default a getter returns the field as
+stored. A game that encrypts the field supplies the getter's body, and every use in the SDK
+decrypts it. That includes the predefined functions (`GetFullName`, `IsA`, `GetFunction`…), the
+`TestSuit`, and your own code.
+
+| SDK type | Field → getter |
+| --- | --- |
+| `FName` | `ComparisonIndex` → `GetComparisonIndex()`, `Number` → `GetNumber()` |
+| `UObject` | `Flags` → `GetFlags()`, `Index` → `GetIndex()`, `Class` → `GetClass()`, `Outer` → `GetOuter()` |
+| `UStruct` | `SuperStruct` → `GetSuperStruct()`, `Children` → `GetChildren()`, `ChildProperties` → `GetChildProperties()`, `Size` → `GetSize()`, `MinAlignment` → `GetMinAlignment()` |
+| `UClass` | `CastFlags` → `GetCastFlags()`, `ClassDefaultObject` → `GetClassDefaultObject()`, `ImplementedInterfaces` → `GetImplementedInterfaces()` |
+| `UFunction` | `FunctionFlags` → `GetFunctionFlags()` and `SetFunctionFlags(Value)`, `NumParams` → `GetNumParams()`, `ParamSize` → `GetParamSize()`, `ExecFunction` → `GetExecFunction()` |
+| `FProperty` / `UProperty` | `ArrayDim` → `GetArrayDim()`, `ElementSize` → `GetElementSize()`, `PropertyFlags` → `GetPropertyFlags()`, `Offset` → `GetOffset()` |
+| `TNameEntryArray`, `FNameEntry` | `NumElements` → `GetNumElements()`, `Index` → `GetIndex()` |
+| `FNamePool`, `FNameEntry` | `MaxChunkIndex` → `GetMaxChunkIndex()`, `ByteCursor` → `GetByteCursor()`, `Header` → `GetHeader()` |
+| `TUObjectArray` | `Objects` → `GetObjects()`, `NumElements` → `GetNumElements()`, `MaxElements` → `GetMaxElements()`, plus `MaxChunks` → `GetMaxChunks()` and `NumChunks` → `GetNumChunks()` for a chunked array |
+| `FUObjectItem` | `Object` → `GetObject()` |
+
+A getter exists only where the dumper found its field. The bodies live in their own settings
+namespace, `Settings.CppGenerator.EngineFieldAccessors`, laid out like `FDecryptCallbacks`, so a profile
+sets the SDK body next to the hook it mirrors:
+
+```c++
+// OverrideDecryptCallbacks: how the dumper reads it
+Callbacks.UObject.Index = [](const FDecryptContext<int32>& Context) -> int32
+{
+    return Context.RawValue ^ 0x5A5A5A5A;
+};
+
+// OverrideSettings: how the SDK reads it; the body runs as a const member of UObject
+Settings.CppGenerator.EngineFieldAccessors.UObject.Index = R"({
+    return Index ^ 0x5A5A5A5A;
+})";
+```
+
+`UFunction.SetFunctionFlags` is the setter's body, which receives `Value` and must store it
+encrypted. The generated functions use it to mark a call native for one `ProcessEvent`.
+
+The layout assertions still check every private field. Each such type declares
+`template<typename> friend struct TLayoutAsserts;`, and its assertions run inside a
+`TLayoutAsserts<Type>` specialization.
+
+### 2.4 Overriding a default permanently
 
 Every override lives under `GSettings.CppGenerator`, grouped by which generated namespace it belongs
 to:
@@ -96,7 +141,6 @@ to:
 - `.GetNameByIndexFuncBody`
 - `.GetObjectItemByIndexFuncBody`
 - `.GetObjectByIndexFuncBody`
-- `.ObjectItemGetObjectFuncBody` (the body of `FUObjectItem::GetObject()`)
 
 `DecryptionUtils`
 
@@ -112,6 +156,19 @@ to:
 - `.DecryptFNameUTF8FuncBody`
 - `.DecryptFNameUTF16FuncBody`
 - `.DecryptFNameUTF32FuncBody`
+
+`EngineFieldAccessors` (getter bodies, see 2.3)
+
+- `.FName.CompIdx`, `.FName.Number`
+- `.UObject.Flags`, `.UObject.Index`, `.UObject.Class`, `.UObject.Outer`
+- `.UStruct.SuperStruct`, `.UStruct.Children`, `.UStruct.ChildProperties`, `.UStruct.Size`, `.UStruct.MinAlignment`
+- `.UClass.CastFlags`, `.UClass.ClassDefaultObject`, `.UClass.ImplementedInterfaces`
+- `.UFunction.FunctionFlags`, `.UFunction.SetFunctionFlags`, `.UFunction.NumParams`, `.UFunction.ParamSize`, `.UFunction.ExecFunction`
+- `.Property.ArrayDim`, `.Property.ElementSize`, `.Property.PropertyFlags`, `.Property.Offset_Internal`
+- `.NameArray.NumElements`, `.NameArray.FNameEntry.Index`
+- `.NamePool.MaxChunkIndex`, `.NamePool.ByteCursor`, `.NamePool.FNameEntry.Header`
+- `.FixedObjects.Objects`, `.FixedObjects.NumObjects`, `.FixedObjects.MaxObjects`, `.FixedObjects.FUObjectItem.Object`
+- `.ChunkedObjects.Objects`, `.ChunkedObjects.NumElements`, `.ChunkedObjects.MaxElements`, `.ChunkedObjects.MaxChunks`, `.ChunkedObjects.NumChunks`, `.ChunkedObjects.FUObjectItem.Object`
 
 all in [Dumper/Settings.h](Dumper/Settings.h). Setting one replaces that
 body in every SDK generated afterwards, which is the better option than re-editing a regenerated file.
@@ -196,7 +253,20 @@ if (MyController->Pawn->IsA(SDK::AGameSpecificPawn::StaticClass()))
 }
 ```
 
-### 3.6 Iterating GObjects
+### 3.6 Reading engine fields
+
+Core engine fields are read through their getters (see 2.3), never directly:
+
+```c++
+SDK::UClass*  Class = Obj->GetClass();
+SDK::UObject* Outer = Obj->GetOuter();
+SDK::int32    Index = Obj->GetIndex();
+
+for (const SDK::UStruct* Struct = Class; Struct; Struct = Struct->GetSuperStruct())
+    printf("%s (0x%X bytes)\n", Struct->GetName().c_str(), Struct->GetSize());
+```
+
+### 3.7 Iterating GObjects
 
 ```c++
 SDK::TUObjectArray* GObjects = SDK::InSDKUtils::GetGObjects();

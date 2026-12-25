@@ -222,13 +222,18 @@ void OverrideDecryptCallbacks(FDecryptCallbacks& Callbacks) const override
 }
 ```
 
-These hooks are what the dumper uses to read an encrypted value correctly. A profile that also
-wants the generated SDK to decrypt the same value at runtime sets the matching
-`Settings.CppGenerator.DecryptionUtils.DecryptXFuncBody` in `OverrideSettings` — see
-[UsingTheSDK.md](UsingTheSDK.md#22-when-the-defaults-are-not-enough) for the full list and the three
-profiles that already do this. An object pointer spread across the whole `FUObjectItem`, rather than
-held encrypted in its `Object` field, is handled by `Settings.CppGenerator.InSDKUtils.ObjectItemGetObjectFuncBody`
-instead.
+These decryption hooks are what the dumper uses to read an encrypted value correctly. The generated SDK
+reads the same values at runtime, so a profile sets the matching SDK body in `OverrideSettings`:
+
+- **Engine fields** (`FName`, `UObject`, `UStruct`, `UClass`, `UFunction`, `UProperty`/`FProperty`, and the
+  name and object containers): every field with a decryption hook is `private` in the SDK and read through a
+  getter such as `UObject::GetClass()`. Set its body in `Settings.CppGenerator.EngineFieldAccessors`,
+  which mirrors the `FDecryptCallbacks` layout. An object pointer spread across the whole
+  `FUObjectItem` goes in `EngineFieldAccessors.<Fixed|Chunked>Objects.FUObjectItem.Object`.
+- **Globals, chunk and entry addresses, and name characters**: set
+  `Settings.CppGenerator.DecryptionUtils.DecryptXFuncBody`.
+
+[UsingTheSDK.md](UsingTheSDK.md#23-engine-fields-behind-getters) lists every getter and setting.
 
 ### Examples
 
