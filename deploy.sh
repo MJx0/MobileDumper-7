@@ -177,7 +177,8 @@ deploy_android() {
 	stamp="$(date '+%Y%m%d-%H%M%S')"
 	local remote_output="/data/local/tmp/md7_dumps_${stamp}"
 	local log_file
-	log_file="$(mktemp -t md7_deploy)"
+	# An explicit XXXXXX template: GNU mktemp rejects a -t prefix without one.
+	log_file="$(mktemp "${TMPDIR:-/tmp}/md7_deploy.XXXXXX")"
 
 	section "Push & run"
 	info "Installing: $local_exe"
@@ -224,7 +225,7 @@ deploy_android() {
 	rm -f "$log_file"
 
 	local local_zip
-	local_zip="$(mktemp -t md7_dump).zip"
+	local_zip="$(mktemp "${TMPDIR:-/tmp}/md7_dump.XXXXXX")"
 
 	section "Pull dump"
 	info "Pulling ${remote_zip}"
