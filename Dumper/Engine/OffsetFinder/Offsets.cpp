@@ -203,6 +203,7 @@ bool FInGenOffsets::Init(std::string& OutErrorString)
 		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "(Late) Initializing FName...\n");
 		const int32 EarlyFNameSize = this->FName.SizeOf;
 		this->PostInit_FName();
+		this->Init_FName_Alignment();
 
 		// UEnum::Names pairs hold an FName, so their layout was read with the early FName size.
 		if (this->FName.SizeOf != EarlyFNameSize && GEnumLayoutSample && this->UEnum.Names != OffsetFinder::OffsetNotFound)
@@ -803,6 +804,61 @@ void FInGenOffsets::PostInit_FName()
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "(Late) FName.CompIdx = 0x{:X}\n", (uint32_t)MD7::Globals::GOffsets.FName.CompIdx);
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "(Late) FName.Number = 0x{:X}\n", (uint32_t)MD7::Globals::GOffsets.FName.Number);
 	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "(Late) FName.SizeOf = 0x{:X}\n", (uint32_t)MD7::Globals::GOffsets.FName.SizeOf);
+}
+
+void FInGenOffsets::Init_FName_Alignment()
+{
+	/*
+	 * Engines that overlay FName with a uint64 make it 8-aligned, even on 32-bit, which changes containers such as
+	 * TPair<FName, int32>. A script struct holding only names is aligned like FName, or more if it asks for more,
+	 * so the smallest such alignment is FName's own.
+	 */
+	constexpr int32 kMinSamples = 3;
+
+	this->FName.Alignment = static_cast<int32>(alignof(int32));
+
+	int32 MinAlignment = 0;
+	int32 NumSamples   = 0;
+
+	for (UEObject Obj : ObjectArray())
+	{
+		if (!Obj.IsA(EClassCastFlags::ScriptStruct))
+			continue;
+
+		const UEStruct Struct = Obj.Cast<UEStruct>();
+
+		bool bOnlyNames = true;
+		int32 NumNames  = 0;
+
+		for (UEStruct Current = Struct; Current && bOnlyNames; Current = Current.GetSuper())
+		{
+			for (UEProperty Property : Current.GetProperties())
+			{
+				if (!Property.IsA(EClassCastFlags::NameProperty))
+				{
+					bOnlyNames = false;
+					break;
+				}
+
+				NumNames++;
+			}
+		}
+
+		const int32 Alignment = Struct.GetMinAlignment();
+		if (!bOnlyNames || NumNames == 0 || Alignment <= 0)
+			continue;
+
+		MinAlignment = NumSamples == 0 ? Alignment : std::min(MinAlignment, Alignment);
+		NumSamples++;
+	}
+
+	const bool bIsPlausible = MinAlignment >= static_cast<int32>(alignof(int32)) && MinAlignment <= static_cast<int32>(sizeof(int64)) && this->FName.SizeOf % MinAlignment == 0;
+
+	if (NumSamples >= kMinSamples && bIsPlausible)
+		this->FName.Alignment = MinAlignment;
+
+	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "Init_FName_Alignment: FName.Alignment = 0x{:X} ({} name-only struct(s), smallest alignment 0x{:X})\n",
+	                               this->FName.Alignment, NumSamples, MinAlignment);
 }
 
 bool FInGenOffsets::Init_UField_Next()

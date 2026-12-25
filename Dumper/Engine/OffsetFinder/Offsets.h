@@ -54,9 +54,10 @@ struct FInGenOffsets
 
 	struct
 	{
-		int32 CompIdx = 0;
-		int32 Number  = -1;
-		int32 SizeOf  = 8;
+		int32 CompIdx   = 0;
+		int32 Number    = -1;
+		int32 SizeOf    = 8;
+		int32 Alignment = 4;
 	} FName;
 
 	struct
@@ -217,6 +218,7 @@ struct FInGenOffsets
 	/* FName */
 	void PreInit_FName();
 	void PostInit_FName();
+	void Init_FName_Alignment();
 
 	/* UField */
 	bool Init_UField_Next();

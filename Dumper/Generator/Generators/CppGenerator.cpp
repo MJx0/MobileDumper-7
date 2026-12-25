@@ -5109,7 +5109,7 @@ void CppGenerator::InitPredefinedMembers()
 		            .Offset            = MD7::Globals::GOffsets.FFieldClass.Name,
 		            .Size              = MD7::Globals::GOffsets.FName.SizeOf,
 		            .ArrayDim          = 0x1,
-		            .Alignment         = alignof(int32),
+		            .Alignment         = MD7::Globals::GOffsets.FName.Alignment,
 		            .bIsStatic         = false,
 		            .bIsZeroSizeMember = false,
 		            .bIsBitField       = false,
@@ -5239,7 +5239,7 @@ void CppGenerator::InitPredefinedMembers()
 		            .Offset            = MD7::Globals::GOffsets.FField.Name,
 		            .Size              = MD7::Globals::GOffsets.FName.SizeOf,
 		            .ArrayDim          = 0x1,
-		            .Alignment         = alignof(int32),
+		            .Alignment         = MD7::Globals::GOffsets.FName.Alignment,
 		            .bIsStatic         = false,
 		            .bIsZeroSizeMember = false,
 		            .bIsBitField       = false,
@@ -8493,7 +8493,7 @@ ClassType* GetDefaultObjImpl()
 
 	/* class FName */
 	PredefinedStruct FName = PredefinedStruct{
-	    .UniqueName = "FName", .Size = MD7::Globals::GOffsets.FName.SizeOf, .Alignment = alignof(int32), .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = true, .bIsUnion = false, .Super = nullptr};
+	    .UniqueName = "FName", .Size = MD7::Globals::GOffsets.FName.SizeOf, .Alignment = MD7::Globals::GOffsets.FName.Alignment, .bUseExplictAlignment = MD7::Globals::GOffsets.FName.Alignment > static_cast<int32>(alignof(int32)), .bIsFinal = true, .bIsClass = true, .bIsUnion = false, .Super = nullptr};
 
 	FName.Properties =
 	    {
@@ -9577,7 +9577,7 @@ public:
 
 	/* FScriptDelegate */
 	PredefinedStruct FScriptDelegate = PredefinedStruct{
-	    .UniqueName = "FScriptDelegate", .Size = ScriptDelegateSize, .Alignment = 0x4, .bUseExplictAlignment = false, .bIsFinal = false, .bIsClass = false, .bIsUnion = false, .Super = nullptr};
+	    .UniqueName = "FScriptDelegate", .Size = ScriptDelegateSize, .Alignment = MD7::Globals::GOffsets.FName.Alignment, .bUseExplictAlignment = MD7::Globals::GOffsets.FName.Alignment > static_cast<int32>(alignof(int32)), .bIsFinal = false, .bIsClass = false, .bIsUnion = false, .Super = nullptr};
 
 	FScriptDelegate.Properties =
 	    {
@@ -9600,7 +9600,7 @@ public:
 	            .Offset            = FWeakObjectPtrSize,
 	            .Size              = MD7::Globals::GOffsets.FName.SizeOf,
 	            .ArrayDim          = 0x1,
-	            .Alignment         = 0x4,
+	            .Alignment         = MD7::Globals::GOffsets.FName.Alignment,
 	            .bIsStatic         = false,
 	            .bIsZeroSizeMember = false,
 	            .bIsBitField       = false,

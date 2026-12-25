@@ -610,6 +610,7 @@ bool Generator::InitOffsets(std::string& OutErrorString)
 		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "FName::CompIdx: 0x{:X}\n", (uint32_t)MD7::Globals::GOffsets.FName.CompIdx);
 		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "FName::Number: 0x{:X}\n", (uint32_t)MD7::Globals::GOffsets.FName.Number);
 		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "FName::SizeOf: 0x{:X}\n", (uint32_t)MD7::Globals::GOffsets.FName.SizeOf);
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "FName::Alignment: 0x{:X}\n", (uint32_t)MD7::Globals::GOffsets.FName.Alignment);
 	}
 
 	{

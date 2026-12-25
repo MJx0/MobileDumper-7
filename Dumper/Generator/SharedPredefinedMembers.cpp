@@ -111,7 +111,7 @@ void InitCorePredefinedMembers(PredefinedMemberLookupMapType& OutMembers)
 	            .Offset            = MD7::Globals::GOffsets.UObject.Name,
 	            .Size              = MD7::Globals::GOffsets.FName.SizeOf,
 	            .ArrayDim          = 0x1,
-	            .Alignment         = alignof(int32),
+	            .Alignment         = MD7::Globals::GOffsets.FName.Alignment,
 	            .bIsStatic         = false,
 	            .bIsZeroSizeMember = false,
 	            .bIsBitField       = false,
