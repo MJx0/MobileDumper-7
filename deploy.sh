@@ -242,7 +242,9 @@ deploy_android() {
 	mkdir -p "$dest_dir"
 
 	info "Unpacking into $dest_dir"
-	unzip -q "$local_zip" -d "$dest_dir"
+	# -DD: the zip holds the device's local times, which can be ahead of this machine and keep the
+	# TestSuit build from ever finishing.
+	unzip -q -DD "$local_zip" -d "$dest_dir"
 	rm -f "$local_zip"
 
 	if [[ $dump_status -ne 0 ]]; then

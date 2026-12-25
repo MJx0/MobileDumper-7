@@ -249,8 +249,9 @@ IF NOT EXIST "%DEST_DIR%" (
 )
 
 CALL :info "Unpacking into %DEST_DIR%"
-:: tar avoids Expand-Archive's 260-char MAX_PATH failures on deep SDK paths.
-tar -xf "%LOCAL_ZIP%" -C "%DEST_DIR%"
+:: tar avoids Expand-Archive's 260-char MAX_PATH failures on deep SDK paths. -m: the zip holds the
+:: device's local times, which can be ahead of this PC and keep the TestSuit build from ever finishing.
+tar -m -xf "%LOCAL_ZIP%" -C "%DEST_DIR%"
 IF !ERRORLEVEL! NEQ 0 EXIT /B 1
 
 DEL /F /Q "%LOCAL_ZIP%"
