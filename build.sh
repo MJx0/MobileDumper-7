@@ -190,7 +190,7 @@ build_ios_theos() {
         warn "dSYM ${dsym##*/} absent — falling back to ${fallback##*/}, which may predate this build"
         ok "iOS dSYM:   ${fallback}"
     else
-        err "dSYM not found at ${dsym} — symbols not extracted"
+        warn "dSYM not found at ${dsym} — symbols not extracted"
     fi
 }
 
@@ -239,7 +239,7 @@ build_ios_cmake() {
     if dsymutil "${dylib}" -o "${dsym}" 2>/dev/null; then
         ok "iOS dSYM:   ${dsym}"
     else
-        err "dsymutil failed — symbols not extracted"
+        warn "dsymutil failed — symbols not extracted"
     fi
 }
 
@@ -283,7 +283,7 @@ build_android_one() {
 
     local tag
     if ! tag="$(host_tag)"; then
-        err "Unsupported host OS — symbols not extracted"
+        warn "Unsupported host OS — symbols not extracted"
         return 0
     fi
 
@@ -292,7 +292,7 @@ build_android_one() {
         "${objcopy}" --only-keep-debug "${artifact}" "${artifact}.debug"
         ok "Android symbols: ${artifact}.debug"
     else
-        err "llvm-objcopy not found — symbols not extracted"
+        warn "llvm-objcopy not found — symbols not extracted"
     fi
 }
 
