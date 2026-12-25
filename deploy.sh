@@ -67,6 +67,13 @@ esac
 deploy_android() {
 	local build_type="release"
 
+	# adb wait-for-device below blocks forever without a device, and every adb call fails with several attached.
+	local adb_state
+	if ! adb_state="$(adb get-state 2>&1)"; then
+		err "No usable device (${adb_state#error: }) - connect one, or set ANDROID_SERIAL when several are attached"
+		exit 1
+	fi
+
 	section "Architecture"
 	info "1) arm32   - a 32-bit game on mobile"
 	info "2) arm64   - a 64-bit game on mobile"
@@ -195,7 +202,7 @@ deploy_android() {
 
 	# Not anchored to column 0: the dumper's own log lines are prefixed with a color escape code.
 	local package
-	package="$(grep -a 'Process Name: ' "$log_file" | tail -1 | sed -E 's/.*Process Name: //' | tr -d '\r')"
+	package="$(grep -a 'Process Name: ' "$log_file" | tail -1 | sed -E 's/.*Process Name: //' | tr -d '\r' || true)"
 
 	if [[ -z "$package" ]]; then
 		err "Couldn't find the dumped package name in the dumper's own output"
@@ -204,7 +211,7 @@ deploy_android() {
 	fi
 
 	local remote_zip
-	remote_zip="$(run_root "ls ${remote_output}/MobileDumper-7/*.zip" 2>/dev/null | tr -d '\r')"
+	remote_zip="$(run_root "ls ${remote_output}/MobileDumper-7/*.zip" 2>/dev/null | tr -d '\r' || true)"
 
 	if [[ -z "$remote_zip" ]]; then
 		err "No dump zip produced under ${remote_output} - check the dumper output above"

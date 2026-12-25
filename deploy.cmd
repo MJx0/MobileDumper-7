@@ -62,6 +62,13 @@ IF NOT "!TARGET_CHOICE!"=="1" (
 	EXIT /B 1
 )
 
+:: adb wait-for-device below blocks forever without a device, and every adb call fails with several attached.
+adb get-state >NUL
+IF !ERRORLEVEL! NEQ 0 (
+	CALL :err "No usable device - connect one, or set ANDROID_SERIAL when several are attached"
+	EXIT /B 1
+)
+
 :: -- Architecture --------------------------------------------------------------
 
 CALL :section "Architecture"
