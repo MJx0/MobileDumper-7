@@ -229,8 +229,8 @@ reads the same values at runtime, so a profile sets the matching SDK body in `Ov
 - **Engine fields** (`FName`, `UObject`, `UStruct`, `UClass`, `UFunction`, `UProperty`/`FProperty`, and the
   name and object containers): every field with a decryption hook is `private` in the SDK and read through a
   getter such as `UObject::GetClass()`. Set its body in `Settings.CppGenerator.EngineFieldAccessors`,
-  which mirrors the `FDecryptCallbacks` layout. An object pointer spread across the whole
-  `FUObjectItem` goes in `EngineFieldAccessors.<Fixed|Chunked>Objects.FUObjectItem.Object`.
+  which mirrors the `FDecryptCallbacks` layout. The object pointer of an `FUObjectItem` goes in
+  `EngineFieldAccessors.<Fixed|Chunked>Objects.FUObjectItem.Object`.
 - **Globals, chunk and entry addresses, and name characters**: set
   `Settings.CppGenerator.DecryptionUtils.DecryptXFuncBody`.
 

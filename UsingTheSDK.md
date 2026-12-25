@@ -40,7 +40,7 @@ The remaining five follow the layout recorded at dump time:
 | `GetGNames` | adds `Offsets::GNames` to the image base, dereferencing it when the dumper found a pointer rather than the container itself |
 | `GetGObjects` | adds `Offsets::GObjects` to the image base, dereferencing it when the dumper found a pointer rather than the container itself |
 | `GetObjectItemByIndex` | gets the `FUObjectItem` at an index from `FFixedUObjectArray` or `FChunkedUObjectArray`, or `nullptr` when the index is out of range |
-| `GetObjectByIndex` | returns that item's `FUObjectItem::GetObject()`, the getter of its `Object` field, which by default passes it through `DecryptionUtils::DecryptFObjectItemEntry` |
+| `GetObjectByIndex` | returns that item's `FUObjectItem::GetObject()`, the getter of its `Object` field (see 2.3) |
 | `GetNameByIndex` | decodes a legacy `TNameEntryArray` entry or an `FNamePool` entry; returns an empty string for an index past the array's element count, or in a pool block that was never allocated, whenever the dumper located that count. `Index` is the decoded comparison index, as `FName::GetComparisonIndex()` returns it |
 
 A game that resolves these differently can be
@@ -49,7 +49,7 @@ accommodated by manually editing those functions.
 ### 2.2 When the defaults are not enough
 
 If a game encrypts `GNames`, `GObjects`, `GEngine`, `GWorld`, the name chunk/entry addresses, the
-`UObject` pointer inside each `FUObjectItem`, or the name characters themselves, the default
+object chunk addresses, or the name characters themselves, the default
 accessors above can't read them — they only know how to read plain values. For each of those,
 there's a matching function in a second namespace, `DecryptionUtils`, next to `InSDKUtils`:
 
@@ -60,7 +60,6 @@ there's a matching function in a second namespace, `DecryptionUtils`, next to `I
 | `DecryptFNameChunk(uintptr_t, int32)` / `DecryptFNameEntry(uintptr_t, int32)` | the name container's chunk/block table and its entries |
 | `DecryptFNameStringAddr(uintptr_t)` | where an entry's characters actually live, for pools that store them out of line rather than inline after the header |
 | `DecryptObjectsChunk(uintptr_t, int32)` | the chunk address within object array, indexed by its slot |
-| `DecryptFObjectItemEntry(UObject*)` | the `UObject*` inside each `FUObjectItem` |
 | `DecryptFNameUTF8/16/32(CharT*, int32)` | the name characters, in place |
 
 Each one does nothing by default. To use one, set
@@ -78,10 +77,35 @@ Settings.CppGenerator.DecryptionUtils.DecryptFNameUTF8FuncBody = R"({
 Once set, every SDK generated for that game decrypts the value on its own. See [Dumper/Profile/CustomProfiles/](Dumper/Profile/CustomProfiles/) for
 real examples.
 
-`DecryptFObjectItemEntry` only sees the `Object` field. When a game spreads the object pointer
-across the item instead (for example high bits in one field and low bits in another), replace
-`FUObjectItem::GetObject()` as a whole with `Settings.CppGenerator.EngineFieldAccessors.<Fixed|Chunked>Objects.FUObjectItem.Object`
-(see 2.3).
+The `UObject` pointer inside each `FUObjectItem` is an engine field, so it has no function here:
+set the body of `FUObjectItem::GetObject()` with
+`Settings.CppGenerator.EngineFieldAccessors.<Fixed|Chunked>Objects.FUObjectItem.Object` (see 2.3).
+The body runs inside the item, so it can read `Object` and, when a game spreads the pointer across
+the item, the other fields through `this`.
+
+For example, an item that keeps the pointer's high half in `Object` and its low half in a
+`uint32` at +0x8:
+
+```c++
+// OverrideDecryptCallbacks: how the dumper reads it; Address is where the item's Object field is
+Callbacks.ChunkedObjects.FUObjectItem.Object = [](const FDecryptContext<uintptr_t>& Context) -> uintptr_t
+{
+    const uint64 High = Context.RawValue & 0xFFFFFFFF00000000ULL;
+    const uint64 Low  = MD7::Globals::GMemory->Read<uint32>(Context.Address + 0x8);
+    return High | Low;
+};
+
+// OverrideSettings: how the SDK reads it; the body runs as a const member of FUObjectItem
+Settings.CppGenerator.EngineFieldAccessors.ChunkedObjects.FUObjectItem.Object = R"({
+    const uint64 High = reinterpret_cast<uint64>(Object) & 0xFFFFFFFF00000000ULL;
+    const uint64 Low  = *reinterpret_cast<const uint32*>(reinterpret_cast<const uint8*>(this) + 0x8);
+    return reinterpret_cast<class UObject*>(High | Low);
+})";
+```
+
+A pointer that is only encoded, such as one XORed with a key, needs nothing but `Object`:
+`return reinterpret_cast<class UObject*>(reinterpret_cast<uint64>(Object) ^ Key);`. Use
+`FixedObjects` instead of `ChunkedObjects` for a game with a fixed object array.
 
 ### 2.3 Engine fields behind getters
 
@@ -153,7 +177,6 @@ to:
 - `.DecryptFNameEntryFuncBody`
 - `.DecryptFNameStringAddrFuncBody`
 - `.DecryptObjectsChunkFuncBody`
-- `.DecryptFObjectItemEntryFuncBody`
 - `.DecryptFNameUTF8FuncBody`
 - `.DecryptFNameUTF16FuncBody`
 - `.DecryptFNameUTF32FuncBody`

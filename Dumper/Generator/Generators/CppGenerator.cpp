@@ -183,9 +183,7 @@ namespace CppGeneratorUtils
 
 			const std::string& Name = Member.GetName();
 
-			// An item's object is passed through the long-standing per-object hook unless a getter body replaces it.
-			const std::string DefaultGetter = (StructName == "FUObjectItem" && Name == "Object") ? fmt::format("{{\n\treturn DecryptionUtils::DecryptFObjectItemEntry({});\n}}", Name)
-			                                                                                     : fmt::format("{{\n\treturn {};\n}}", Name);
+			const std::string DefaultGetter = fmt::format("{{\n\treturn {};\n}}", Name);
 
 			Out += fmt::format("\tinline decltype({0}) {1}() const\n{2}", Name, Accessor->GetterName, IndentBody(Accessor->GetterBody->empty() ? DefaultGetter : *Accessor->GetterBody));
 
@@ -7466,7 +7464,6 @@ namespace InSDKUtils
 	uintptr_t DecryptFNameEntry(uintptr_t EntryAddr, int32 EntryIndex);
 	uintptr_t DecryptFNameStringAddr(uintptr_t StringAddr);
 	uintptr_t DecryptObjectsChunk(uintptr_t ChunkAddr, int32 ChunkIndex);
-	UObject* DecryptFObjectItemEntry(UObject* Object);
 	void DecryptFNameUTF8(char* Data, int32 Len);
 	void DecryptFNameUTF16(char16_t* Data, int32 Len);
 	void DecryptFNameUTF32(char32_t* Data, int32 Len);
@@ -7691,12 +7688,6 @@ std::string InSDKUtils::DecodeNameString(const void* Data, int32 NumChars, int32
 	BasicCpp << fmt::format(R"(uintptr_t DecryptionUtils::DecryptObjectsChunk(uintptr_t ChunkAddr, int32 ChunkIndex)
 {})",
 	                        CppDecryptSettings.DecryptObjectsChunkFuncBody.empty() ? "{\n\treturn ChunkAddr;\n}\n" : CppDecryptSettings.DecryptObjectsChunkFuncBody);
-
-	BasicCpp << "\n";
-
-	BasicCpp << fmt::format(R"(UObject* DecryptionUtils::DecryptFObjectItemEntry(UObject* Object)
-{})",
-	                        CppDecryptSettings.DecryptFObjectItemEntryFuncBody.empty() ? "{\n\treturn Object;\n}\n" : CppDecryptSettings.DecryptFObjectItemEntryFuncBody);
 
 	BasicCpp << "\n";
 

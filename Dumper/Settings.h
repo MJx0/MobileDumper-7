@@ -186,10 +186,6 @@ struct FSettings
 			/// Empty emits a default that returns the address unchanged.
 			std::string DecryptObjectsChunkFuncBody = "";
 
-			/// Override body for @c DecryptionUtils::DecryptFObjectItemEntry(UObject*).
-			/// Empty emits a default that returns the pointer unchanged.
-			std::string DecryptFObjectItemEntryFuncBody = "";
-
 			/// Override body for @c DecryptionUtils::DecryptFNameUTF8(char*, int32).
 			/// Empty emits a default no-op.
 			std::string DecryptFNameUTF8FuncBody = "";
@@ -330,8 +326,7 @@ struct FSettings
 
 				struct FUObjectItemAccessors
 				{
-					/// Body of @c FUObjectItem::GetObject(). Empty emits a default that passes the field through
-					/// @c DecryptionUtils::DecryptFObjectItemEntry.
+					/// Body of @c FUObjectItem::GetObject().
 					std::string Object = "";
 				} FUObjectItem;
 			} FixedObjects;
@@ -351,8 +346,7 @@ struct FSettings
 
 				struct FUObjectItemAccessors
 				{
-					/// Body of @c FUObjectItem::GetObject(). Empty emits a default that passes the field through
-					/// @c DecryptionUtils::DecryptFObjectItemEntry.
+					/// Body of @c FUObjectItem::GetObject().
 					std::string Object = "";
 				} FUObjectItem;
 			} ChunkedObjects;
