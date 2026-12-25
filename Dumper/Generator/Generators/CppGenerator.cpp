@@ -2743,7 +2743,7 @@ namespace
 	}
 
 	// GEngine/GWorld aren't required - a game may legitimately not expose them.
-	void CheckEngineGlobal(const char* Label, uintptr_t Offset, const char* ClassName)
+	void CheckEngineGlobal(const char* Label, uintptr_t Offset, uintptr_t (*Decrypt)(uintptr_t), const char* ClassName)
 	{
 		if (Offset == 0)
 		{
@@ -2760,7 +2760,7 @@ namespace
 		}
 
 		// Typed as UObject*: not every dump has the reflected class, and identity is all we need.
-		SDK::UObject* Instance = *reinterpret_cast<SDK::UObject**>(Slot);
+		SDK::UObject* Instance = reinterpret_cast<SDK::UObject*>(Decrypt(*reinterpret_cast<uintptr_t*>(Slot)));
 
 		if (!IsPlausibleObject(Instance))
 		{
@@ -2785,8 +2785,8 @@ namespace
 	{
 		Section("Engine Globals");
 
-		CheckEngineGlobal("GEngine", SDK::Offsets::GEngine, "Engine");
-		CheckEngineGlobal("GWorld", SDK::Offsets::GWorld, "World");
+		CheckEngineGlobal("GEngine", SDK::Offsets::GEngine, &SDK::DecryptionUtils::DecryptGEngine, "Engine");
+		CheckEngineGlobal("GWorld", SDK::Offsets::GWorld, &SDK::DecryptionUtils::DecryptGWorld, "World");
 	}
 
 	// The SDK accessors work without the static offsets (GObjects scan, GameViewport->World), so test them directly.
