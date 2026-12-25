@@ -2337,6 +2337,7 @@ void RunValidationSuite();
 // GObjects/GNames resolve
 // FNames decode correctly
 // The class hierarchy walks
+// ULevel::Actors and UDataTable::RowMap hold what they should
 // ProcessEvent calls a native function
 
 #include "Host.h"
@@ -2350,6 +2351,8 @@ void RunValidationSuite();
 #include <cstring>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "SDK.hpp"
@@ -2972,6 +2975,255 @@ namespace
 		Check(Parms.ReturnValue == -993, "ProcessEvent runs Add_IntInt(-1000, 7)", "returned %d", Parms.ReturnValue);
 	}
 
+	// ULevel::Actors is not reflected, so it is checked from both sides: its entries are actors of that level,
+	// and the live actors of a level are listed in it.
+	template<typename LevelType>
+	void CheckLevelActors()
+	{
+		Section("Level Actors");
+
+		if constexpr (!requires(LevelType* Level) { Level->Actors; })
+		{
+			Info("ULevel::Actors was not found by the dumper, skipping");
+		}
+		else
+		{
+			constexpr int32_t kMaxLevels  = 8;
+			constexpr int32_t kMaxEntries = 1 << 20;
+
+			SDK::TUObjectArray* Objects = SDK::InSDKUtils::GetGObjects();
+			const int32_t Num           = Objects->Num();
+
+			std::unordered_map<SDK::UObject*, std::unordered_set<SDK::UObject*>> Listed;
+			int32_t Levels       = 0;
+			int32_t BadArrays    = 0;
+			int32_t Entries      = 0;
+			int32_t EntriesOwned = 0;
+
+			for (int32_t i = 0; i < Num && Levels < kMaxLevels; i++)
+			{
+				SDK::UObject* Obj = SDK::InSDKUtils::GetObjectByIndex(i);
+
+				if (!IsPlausibleObject(Obj) || Obj->IsDefaultObject() || !Obj->IsA(LevelType::StaticClass()))
+					continue;
+
+				Levels++;
+
+				const auto& Actors = static_cast<LevelType*>(Obj)->Actors;
+				const int32_t Count = Actors.Num();
+
+				if (Count < 0 || Count > kMaxEntries || Actors.Max() < Count
+				    || (Count > 0 && !Host::IsReadable(reinterpret_cast<uintptr_t>(Actors.GetDataPtr()), Count * sizeof(void*))))
+				{
+					BadArrays++;
+					continue;
+				}
+
+				std::unordered_set<SDK::UObject*>& Set = Listed[Obj];
+
+				for (int32_t j = 0; j < Count; j++)
+				{
+					SDK::UObject* Actor = Actors.GetDataPtr()[j];
+					if (!Actor)
+						continue;
+
+					Set.insert(Actor);
+					Entries++;
+
+					if (IsPlausibleObject(Actor) && Actor->IsA(SDK::AActor::StaticClass()) && Actor->GetOuter() == Obj)
+						EntriesOwned++;
+				}
+			}
+
+			if (Levels == 0)
+			{
+				Info("No level is loaded yet, skipping");
+				return;
+			}
+
+			Check(BadArrays == 0, "ULevel::Actors reads as an array in every level", "%d level(s)", Levels);
+
+			if (Entries > 0)
+				Check(EntriesOwned * 100 >= Entries * 95, "ULevel::Actors entries are actors of their level", "%d/%d", EntriesOwned, Entries);
+
+			// Destroyed actors leave the array before GC frees them, hence the tolerance.
+			int32_t Owned  = 0;
+			int32_t InList = 0;
+
+			for (int32_t i = 0; i < Num; i++)
+			{
+				SDK::UObject* Obj = SDK::InSDKUtils::GetObjectByIndex(i);
+
+				if (!IsPlausibleObject(Obj) || Obj->IsDefaultObject() || !Obj->IsA(SDK::AActor::StaticClass()))
+					continue;
+
+				const auto It = Listed.find(Obj->GetOuter());
+				if (It == Listed.end())
+					continue;
+
+				Owned++;
+
+				if (It->second.contains(Obj))
+					InList++;
+			}
+
+			if (Owned == 0)
+			{
+				Info("No live actor belongs to the sampled levels, skipping");
+				return;
+			}
+
+			Check(InList * 100 >= Owned * 90, "Live actors are listed in their level's Actors", "%d/%d", InList, Owned);
+		}
+	}
+
+	// Visits every element of a TMap or TCompactMap; false if its header is not a plausible map.
+	template<typename MapType, typename FuncType>
+	bool ForEachMapPair(const MapType& Map, FuncType&& Body)
+	{
+		constexpr int32_t kMaxElements = 1 << 20;
+
+		if constexpr (requires { Map.NumAllocated(); })
+		{
+			if (Map.Num() < 0 || Map.NumAllocated() < Map.Num() || Map.Max() < Map.NumAllocated() || Map.Max() > kMaxElements)
+				return false;
+
+			for (int32_t i = 0; i < Map.NumAllocated(); i++)
+			{
+				if (Map.IsValidIndex(i))
+					Body(Map[i]);
+			}
+		}
+		else
+		{
+			if (Map.Num() < 0 || Map.Max() < Map.Num() || Map.Max() > kMaxElements)
+				return false;
+
+			if (Map.Num() > 0 && !Host::IsReadable(reinterpret_cast<uintptr_t>(Map.GetDataPtr()), Map.Num() * sizeof(*Map.GetDataPtr())))
+				return false;
+
+			for (int32_t i = 0; i < Map.Num(); i++)
+				Body(Map[i]);
+		}
+
+		return true;
+	}
+
+	// UDataTable::RowMap is not reflected; at a wrong offset its keys stop being names and its rows stop being readable.
+	template<typename TableType>
+	void CheckDataTables()
+	{
+		Section("Data Tables");
+
+		if constexpr (!requires(TableType* Table) { Table->RowMap; Table->RowStruct; })
+		{
+			Info("UDataTable::RowMap or RowStruct is missing, skipping");
+		}
+		else
+		{
+			constexpr int32_t kMaxTables = 64;
+
+			SDK::TUObjectArray* Objects = SDK::InSDKUtils::GetGObjects();
+			const int32_t Num           = Objects->Num();
+
+			// Rows are filled while a table serializes, so a table that is still loading may be half built.
+			constexpr SDK::EObjectFlags kLoadingFlags = SDK::EObjectFlags::NeedLoad | SDK::EObjectFlags::NeedPostLoad | SDK::EObjectFlags::WillBeLoaded;
+
+			// The game may empty and refill a loaded table while it is read, leaving freed rows in it for a moment.
+			constexpr int32_t kMaxResamples = 3;
+
+			int32_t Tables    = 0;
+			int32_t Loading   = 0;
+			int32_t Resampled = 0;
+			int32_t BadMaps   = 0;
+			int32_t Rows      = 0;
+			int32_t GoodRows  = 0;
+
+			for (int32_t i = 0; i < Num && Tables < kMaxTables; i++)
+			{
+				SDK::UObject* Obj = SDK::InSDKUtils::GetObjectByIndex(i);
+
+				if (!IsPlausibleObject(Obj) || Obj->IsDefaultObject() || !Obj->IsA(TableType::StaticClass()))
+					continue;
+
+				if (Obj->GetFlags() & kLoadingFlags)
+				{
+					Loading++;
+					continue;
+				}
+
+				TableType* Table = static_cast<TableType*>(Obj);
+
+				SDK::UStruct* RowStruct = Table->RowStruct;
+				if (!IsPlausibleStruct(RowStruct))
+					continue;
+
+				const int32_t RowSize = RowStruct->GetSize();
+				Tables++;
+
+				int32_t TableRows = 0;
+				int32_t TableGood = 0;
+				bool bIsMap       = false;
+
+				for (int32_t Attempt = 0; Attempt <= kMaxResamples; Attempt++)
+				{
+					if (Attempt > 0)
+					{
+						if (Attempt == 1)
+							Resampled++;
+
+						std::this_thread::sleep_for(std::chrono::seconds(1));
+					}
+
+					TableRows = 0;
+					TableGood = 0;
+
+					bIsMap = ForEachMapPair(Table->RowMap, [&](const auto& Pair)
+					{
+						TableRows++;
+
+						const std::string Name = Pair.Key().ToString();
+						const uintptr_t Row    = reinterpret_cast<uintptr_t>(Pair.Value());
+
+						if (LooksLikeName(Name) && Name != "None" && Row && Host::IsReadable(Row, RowSize > 0 ? RowSize : 1))
+							TableGood++;
+					});
+
+					if (bIsMap && TableGood == TableRows)
+						break;
+				}
+
+				Rows     += TableRows;
+				GoodRows += TableGood;
+
+				if (!bIsMap)
+					BadMaps++;
+			}
+
+			if (Loading > 0)
+				Info("%d data table(s) still loading, not sampled", Loading);
+
+			if (Resampled > 0)
+				Info("%d data table(s) had bad rows on first read and were read again", Resampled);
+
+			if (Tables == 0)
+			{
+				Info("No data table is loaded yet, skipping");
+				return;
+			}
+
+			Check(BadMaps == 0, "UDataTable::RowMap reads as a map in every table", "%d table(s)", Tables);
+
+			if (Rows == 0)
+			{
+				Info("Every sampled data table is empty, skipping the row check");
+				return;
+			}
+
+			Check(GoodRows == Rows, "Data table rows have a name and readable data", "%d/%d row(s)", GoodRows, Rows);
+		}
+	}
+
 	// Runs one check group under RunGuarded, so a fault is a failure instead of a crash.
 	void RunGroup(const char* What, const std::function<void()>& Body)
 	{
@@ -3039,6 +3291,8 @@ namespace
 		RunGroup("Outer Chains", [&] { CheckOuterChain(Sample); });
 		RunGroup("Engine Globals", [&] { CheckEngineGlobals(); });
 		RunGroup("Engine Accessors", [&] { CheckEngineAccessors(); });
+		RunGroup("Level Actors", [&] { CheckLevelActors<SDK::ULevel>(); });
+		RunGroup("Data Tables", [&] { CheckDataTables<SDK::UDataTable>(); });
 		RunGroup("ProcessEvent", [&] { CheckProcessEvent(); });
 
 		Host::Log("");

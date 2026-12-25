@@ -352,6 +352,8 @@ running game. The `TestSuit` purpose is to check that the SDK's layout is intern
 | Outer Chains | Every object's owner chain ends properly instead of looping or going nowhere |
 | Engine Globals | The engine and world objects, if found, are valid |
 | Engine Accessors | `UEngine::GetEngine()` and `UWorld::GetWorld()` return live objects, with and without the static offsets |
+| Level Actors | `ULevel::Actors` holds actors of that level, and every live actor of a level is listed in it |
+| Data Tables | `UDataTable::RowMap` reads as a map, and every row has a name and readable row data |
 | ProcessEvent | `UFunction::NumParams` and `ParamSize` match `Add_IntInt`, and calling it through `ProcessEvent` returns the right sum, which proves the vtable index |
 
 A failed check is logged as one `[FAIL]` line rather than crashing the run. The log ends with
