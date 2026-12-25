@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "../../Engine/Unreal/UnrealObjects.h"
+#include "../../Utils/Utils.h"
 #include "../HashStringTable.h"
 
 enum class ECollisionType : uint8
@@ -150,19 +151,41 @@ public:
 	template <typename UEType>
 	inline NameInfo GetNameCollisionInfoUnchecked(UEStruct Struct, UEType Member)
 	{
-		CollisionManager::NameContainer& InfosForStruct = NameInfos.at(Struct.GetIndex());
-		uint64 NameInfoIndex                            = TranslationMap[KeyFunctions::GetKeyForCollisionInfo(Struct, Member)];
-
-		return InfosForStruct.at(NameInfoIndex);
+		const NameInfo* Found = FindNameInfoChecked(Struct, Member, "CollisionManager::GetNameCollisionInfoUnchecked");
+		return Found ? *Found : NameInfo();
 	}
 
 private:
+	/* A member without collision info is reported once and yields nullptr, so one bad entry can't abort the dump. */
+	template <typename UEType>
+	inline NameInfo* FindNameInfoChecked(UEStruct Struct, UEType Member, const char* Site)
+	{
+		CollisionManager::NameContainer* InfosForStruct = Utils::Containers::FindChecked(NameInfos, Struct.GetIndex(), Site);
+		if (!InfosForStruct)
+			return nullptr;
+
+		const uint64* NameInfoIndex = Utils::Containers::FindChecked(TranslationMap, KeyFunctions::GetKeyForCollisionInfo(Struct, Member), Site);
+		if (!NameInfoIndex)
+			return nullptr;
+
+		if (*NameInfoIndex >= InfosForStruct->size())
+		{
+			Utils::Containers::ReportOnce(Site, "Name info index " + std::to_string(*NameInfoIndex) + " is out of range.");
+			return nullptr;
+		}
+
+		return &(*InfosForStruct)[*NameInfoIndex];
+	}
+
 	inline NameInfo& GetNameCollisionInfoRefUnchecked(UEStruct Struct, UEProperty Member)
 	{
-		CollisionManager::NameContainer& InfosForStruct = NameInfos.at(Struct.GetIndex());
-		uint64 NameInfoIndex                            = TranslationMap[KeyFunctions::GetKeyForCollisionInfo(Struct, Member)];
+		if (NameInfo* Found = FindNameInfoChecked(Struct, Member, "CollisionManager::GetNameCollisionInfoRefUnchecked"))
+			return *Found;
 
-		return InfosForStruct.at(NameInfoIndex);
+		/* Callers only write the name back, so a scratch entry keeps them going without touching real data. */
+		static NameInfo Scratch;
+		Scratch = NameInfo();
+		return Scratch;
 	}
 };
 

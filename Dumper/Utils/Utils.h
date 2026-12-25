@@ -29,6 +29,30 @@ class IMemory;
 /// @brief Utils shared across the dumper.
 namespace Utils
 {
+	/// @brief Checked container lookups for data that is expected to exist but comes from a target we do not control.
+	namespace Containers
+	{
+		/// @brief Logs @p Message as an error the first time @p Site reports, so a repeated miss in a loop stays quiet.
+		void ReportOnce(const char* Site, const std::string& Message);
+
+		/**
+		 * @brief Looks up @p Key without throwing or inserting.
+		 *
+		 * @param Site Call site name, used to report a miss once.
+		 * @return The mapped value, or nullptr after reporting the miss. The caller decides how to skip.
+		 */
+		template <typename MapType, typename KeyType>
+		auto* FindChecked(MapType& Map, const KeyType& Key, const char* Site)
+		{
+			const auto Found = Map.find(Key);
+			if (Found != Map.end())
+				return &Found->second;
+
+			ReportOnce(Site, "Key " + std::to_string(static_cast<long long>(Key)) + " is missing from its lookup table.");
+			return decltype(&Found->second){};
+		}
+	}
+
 	/// @brief Formats a duration as a value with the best-fitting unit (ns..hr).
 	template <typename Rep, typename Period>
 	std::string ChronoDurationToString(std::chrono::duration<Rep, Period> duration)

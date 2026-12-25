@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CollisionManager.h"
+#include "../../Utils/Utils.h"
 
 class EnumInfoHandle;
 
@@ -150,6 +151,7 @@ public:
 		if (!Enum)
 			return {};
 
-		return EnumInfoOverrides.at(Enum.GetIndex());
+		const EnumInfo* Info = Utils::Containers::FindChecked(EnumInfoOverrides, Enum.GetIndex(), "EnumManager::GetInfo");
+		return Info ? EnumInfoHandle(*Info) : EnumInfoHandle();
 	}
 };

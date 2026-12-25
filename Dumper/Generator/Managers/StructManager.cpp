@@ -538,7 +538,10 @@ void StructManager::Init()
 
 	/* I still hate whoever decided to call "UStruct" "Ustruct" on some UE versions. */
 	if (const UEObject UStructClass = ObjectArray::FindClassFast("struct"))
-		StructInfoOverrides.find(UStructClass.GetIndex())->second.Name = UniqueNameTable.FindOrAdd(std::string("UStruct"), false).first;
+	{
+		if (StructInfo* UStructInfo = Utils::Containers::FindChecked(StructInfoOverrides, UStructClass.GetIndex(), "StructManager::Init"))
+			UStructInfo->Name = UniqueNameTable.FindOrAdd(std::string("UStruct"), false).first;
+	}
 }
 
 bool StructManager::TrimSizeForReusedPadding(UEStruct Struct, int32 ReusedOffset)

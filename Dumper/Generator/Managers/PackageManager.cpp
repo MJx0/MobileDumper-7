@@ -451,7 +451,11 @@ void PackageManager::HelperAddEnumsFromPacakageToFwdDeclarations(UEStruct Struct
 
 void PackageManager::HelperInitEnumFwdDeclarationsForPackage(int32 PackageForFwdDeclarations, int32 RequiredPackage, bool bIsClass)
 {
-	PackageInfo& Info = PackageInfos.at(PackageForFwdDeclarations);
+	PackageInfo* FoundInfo = Utils::Containers::FindChecked(PackageInfos, PackageForFwdDeclarations, "PackageManager::HelperInitEnumFwdDeclarationsForPackage");
+	if (!FoundInfo)
+		return;
+
+	PackageInfo& Info = *FoundInfo;
 
 	std::vector<std::pair<int32, bool>>& EnumsToForwardDeclare = Info.EnumForwardDeclarations;
 
@@ -702,7 +706,11 @@ void PackageManager::IterateDependenciesImplementation(const PackageManagerItera
 	    .VisitedNodes = Params.VisitedNodes,
 	};
 
-	DependencyInfo& Dependencies = PackageInfos.at(Params.RequiredPackage).PackageDependencies;
+	PackageInfo* RequiredInfo = Utils::Containers::FindChecked(PackageInfos, Params.RequiredPackage, "PackageManager::IterateDependenciesImplementation");
+	if (!RequiredInfo)
+		return;
+
+	DependencyInfo& Dependencies = RequiredInfo->PackageDependencies;
 
 	SingleDependencyIterationParamsInternal StructsParams{
 	    .CallbackForEachPackage = CallbackForEachPackage,

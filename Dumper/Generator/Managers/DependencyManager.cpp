@@ -1,5 +1,7 @@
 #include "DependencyManager.h"
 
+#include "../../Utils/Utils.h"
+
 DependencyManager::DependencyManager(int32 ObjectToTrack)
 {
 	AllDependencies.try_emplace(ObjectToTrack, IndexDependencyInfo{});
@@ -27,7 +29,11 @@ size_t DependencyManager::GetNumEntries() const
 
 void DependencyManager::VisitIndexAndDependencies(int32 Index, OnVisitCallbackType Callback) const
 {
-	auto& [IterationHitCounter, Dependencies] = AllDependencies.at(Index);
+	auto* Entry = Utils::Containers::FindChecked(AllDependencies, Index, "DependencyManager::VisitIndexAndDependencies");
+	if (!Entry)
+		return;
+
+	auto& [IterationHitCounter, Dependencies] = *Entry;
 
 	if (IterationHitCounter >= CurrentIterationHitCount)
 		return;

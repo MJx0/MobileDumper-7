@@ -2,6 +2,7 @@
 #include "Logger.h"
 
 #include <filesystem>
+#include <mutex>
 
 #ifdef __ANDROID__
 #include "KittyMemoryEx/KittyAsm.hpp"
@@ -24,6 +25,21 @@ namespace fs = std::filesystem;
 
 namespace Utils
 {
+	void Containers::ReportOnce(const char* Site, const std::string& Message)
+	{
+		static std::mutex Mutex;
+		static std::unordered_set<std::string> ReportedSites;
+
+		{
+			std::lock_guard<std::mutex> Lock(Mutex);
+
+			if (!ReportedSites.insert(Site).second)
+				return;
+		}
+
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Error, "{}: {} Further reports from this call are suppressed.\n", Site, Message);
+	}
+
 
 	namespace Arm64
 	{

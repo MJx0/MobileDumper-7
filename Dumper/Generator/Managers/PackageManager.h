@@ -3,6 +3,7 @@
 #include "../../Engine/Unreal/Enums.h"
 #include "../../Engine/Unreal/UnrealObjects.h"
 
+#include "../../Utils/Utils.h"
 #include "../HashStringTable.h"
 
 #include "DependencyManager.h"
@@ -285,7 +286,8 @@ public:
 
 	static inline PackageInfoHandle GetInfo(int32 PackageIndex)
 	{
-		return PackageInfos.at(PackageIndex);
+		const PackageInfo* Info = Utils::Containers::FindChecked(PackageInfos, PackageIndex, "PackageManager::GetInfo");
+		return Info ? PackageInfoHandle(*Info) : PackageInfoHandle();
 	}
 
 	static inline PackageInfoHandle GetInfo(const UEObject Package)
@@ -293,7 +295,7 @@ public:
 		if (!Package)
 			return {};
 
-		return PackageInfos.at(Package.GetIndex());
+		return GetInfo(Package.GetIndex());
 	}
 
 	static inline PackageInfoIterator IterateOverPackageInfos()
