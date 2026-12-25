@@ -50,6 +50,35 @@ public:
 
 	void OverrideSettings(FSettings& Settings) const override
 	{
+		// SDK counterparts of the Xign property callbacks above: the key parts follow the field.
+		const std::string XignPtrBody = fmt::format(R"({{
+	const uint64* Values = reinterpret_cast<const uint64*>(&$FIELD$);
+
+	if (!Values[0] || !Values[1] || !Values[2])
+		return nullptr;
+
+	const uint64 KeyPart = Values[2] ^ Values[1] ^ 0x{:X}ULL;
+	return reinterpret_cast<decltype($FIELD$)>(Values[0] ^ ((KeyPart >> 1) | (KeyPart << 63)));
+}})",
+		                                            kXignPropertyKey64);
+
+		Settings.CppGenerator.EngineFieldAccessors.UObject.Index = fmt::format(R"({{
+	const uint32* Values = reinterpret_cast<const uint32*>(&Index);
+
+	if (!Values[0] || !Values[1] || !Values[2])
+		return 0;
+
+	const uint32 KeyPart = Values[2] ^ Values[1] ^ 0x{:X}u;
+	return static_cast<int32>(Values[0] ^ ((KeyPart >> 7) | (KeyPart << 25)));
+}})",
+		                                                                 kXignPropertyKey32);
+
+		Settings.CppGenerator.EngineFieldAccessors.UObject.Class = XignPtrBody;
+		Utils::String::ReplaceAll(Settings.CppGenerator.EngineFieldAccessors.UObject.Class, "$FIELD$", "Class");
+
+		Settings.CppGenerator.EngineFieldAccessors.UObject.Outer = XignPtrBody;
+		Utils::String::ReplaceAll(Settings.CppGenerator.EngineFieldAccessors.UObject.Outer, "$FIELD$", "Outer");
+
 		if (GetGameVariant() == NewStateProfile::GameVariant::Default)
 		{
 			Settings.CppGenerator.DecryptionUtils.DecryptFNameUTF8FuncBody = fmt::format(R"({{
