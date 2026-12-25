@@ -371,6 +371,12 @@ dump, configure with `-DMD7_START_DELAY=<seconds>`.
   a tweak, it can also install it onto a device over SSH once it's built (needs `$THEOS` set).
   `clean.sh` removes both the build output and any Theos files.
 
+The Android and iOS build scripts ask whether to compile the full SDK or only its core: the
+sources the `TestSuit` calls into (`Basic.cpp`, `CoreUObject_functions.cpp`,
+`Engine_functions.cpp`). Core builds far faster, because it skips the function bodies of every
+other package. It still checks every layout assertion, since `Validate.cpp` includes every header.
+Set `MD7_SDK_BUILD=core` or `full` to answer it from another script.
+
 `TestSuit` only proves the generated SDK is correct.
 
 Turn this off with `GSettings.CppGenerator.bGenerateSDKCompilationTest` (on by default).

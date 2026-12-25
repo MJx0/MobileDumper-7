@@ -2299,6 +2299,12 @@ void CppGenerator::GenerateTestSuit()
 
 	const std::string& GameName = InternalSettings::GameName;
 
+	// The SDK sources a core build compiles: the packages whose functions the TestSuit calls
+	// (UObject lookups, UEngine::GetEngine, UWorld::GetWorld). Every header is included either way.
+	const std::string& FilePrefix     = MD7::Globals::GSettings.CppGenerator.FilePrefix;
+	const std::string CoreFunctions   = FilePrefix + PackageManager::GetName(ObjectArray::FindClassFast("Object").GetPackageIndex()) + "_functions.cpp";
+	const std::string EngineFunctions = FilePrefix + PackageManager::GetName(ObjectArray::FindClassFast("Engine").GetPackageIndex()) + "_functions.cpp";
+
 	/* Host.h - shared on both platforms. */
 	{
 		StreamType HostHeader(SrcFolder / "Host.h");
@@ -3352,7 +3358,23 @@ else()
 	message(FATAL_ERROR "TestSuit only builds for Android or iOS. Set -DCMAKE_SYSTEM_NAME=Android or iOS.")
 endif()
 
-file(GLOB MD7_SDK_SOURCES "${{MD7_SDK_DIR}}/SDK/*.cpp")
+# core compiles only the SDK sources the TestSuit calls into. Validate.cpp includes every header and
+# Assertions.inl, so every layout assertion is checked either way.
+set(MD7_SDK_BUILD "full" CACHE STRING "SDK sources to compile: full or core")
+set_property(CACHE MD7_SDK_BUILD PROPERTY STRINGS full core)
+
+if(MD7_SDK_BUILD STREQUAL "core")
+	set(MD7_SDK_SOURCES "")
+	foreach(MD7_SDK_FILE Basic.cpp {2} {3})
+		if(EXISTS "${{MD7_SDK_DIR}}/SDK/${{MD7_SDK_FILE}}")
+			list(APPEND MD7_SDK_SOURCES "${{MD7_SDK_DIR}}/SDK/${{MD7_SDK_FILE}}")
+		endif()
+	endforeach()
+elseif(MD7_SDK_BUILD STREQUAL "full")
+	file(GLOB MD7_SDK_SOURCES "${{MD7_SDK_DIR}}/SDK/*.cpp")
+else()
+	message(FATAL_ERROR "MD7_SDK_BUILD must be full or core, got '${{MD7_SDK_BUILD}}'")
+endif()
 
 add_library(MD7TestSuit SHARED
 	${{MD7_SDK_SOURCES}}
@@ -3388,7 +3410,9 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
 endif()
 )CMAKE",
 		                         GameName,
-		                         MD7::Globals::GSettings.CppGenerator.TestSuitStartDelay);
+		                         MD7::Globals::GSettings.CppGenerator.TestSuitStartDelay,
+		                         CoreFunctions,
+		                         EngineFunctions);
 	}
 
 #ifdef __ANDROID__
@@ -3399,6 +3423,9 @@ endif()
 # Builds the TestSuit validation library for the SDK next to this script.
 #
 #   ./build.sh [--build debug|release]
+#
+# Asks whether to compile the full SDK or only the core sources the TestSuit calls into; every
+# layout assertion is checked either way. MD7_SDK_BUILD=core|full answers it when another script calls this.
 #
 # Needs ANDROID_NDK_HOME (or ANDROID_NDK_ROOT), cmake 3.22+.
 set -euo pipefail
@@ -3436,6 +3463,19 @@ case "$BUILD_TYPE" in
 	*) err "Invalid --build '$BUILD_TYPE' (must be debug or release)"; exit 1 ;;
 esac
 
+# A full SDK can take many minutes to compile; core still compiles every layout assertion.
+SDK_BUILD="${{MD7_SDK_BUILD:-}}"
+while [[ -z "$SDK_BUILD" ]]; do
+	read -rp "  Compile the full SDK, or only the core sources the TestSuit needs? [core/full] (core): " SDK_BUILD || true
+	SDK_BUILD="${{SDK_BUILD:-core}}"
+	case "$SDK_BUILD" in core|full) ;; *) warn "Answer core or full"; SDK_BUILD="" ;; esac
+done
+
+case "$SDK_BUILD" in
+	core|full) ;;
+	*) err "Invalid MD7_SDK_BUILD '$SDK_BUILD' (must be core or full)"; exit 1 ;;
+esac
+
 if [[ "$BUILD_TYPE" == "debug" ]]; then CMAKE_BUILD_TYPE="Debug"; else CMAKE_BUILD_TYPE="Release"; fi
 
 BUILD_DIR="$HERE/build/android/$BUILD_TYPE"
@@ -3457,13 +3497,14 @@ fi
 # ABI matching the dump - not user-selectable.
 ANDROID_ABI="{0}"
 
-section "Android ($ANDROID_ABI, $CMAKE_BUILD_TYPE)"
+section "Android ($ANDROID_ABI, $CMAKE_BUILD_TYPE, $SDK_BUILD SDK)"
 info "Configuring..."
 cmake -S "$HERE" -B "$BUILD_DIR" \
 	-DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
 	-DANDROID_ABI="$ANDROID_ABI" \
 	-DANDROID_PLATFORM=android-24 \
 	-DCMAKE_BUILD_TYPE="$CMAKE_BUILD_TYPE" \
+	-DMD7_SDK_BUILD="$SDK_BUILD" \
 	-G Ninja
 
 cmake --build "$BUILD_DIR" --parallel
@@ -3524,6 +3565,14 @@ CALL :err "Unknown option: %~1"
 EXIT /B 1
 :end_parse
 
+REM MD7_SDK_BUILD=core|full answers the SDK question when another script calls this.
+SET "SDK_BUILD=%MD7_SDK_BUILD%"
+IF "%SDK_BUILD%"=="" CALL :ask_sdk
+IF /I NOT "%SDK_BUILD%"=="full" IF /I NOT "%SDK_BUILD%"=="core" (
+	CALL :err "Invalid MD7_SDK_BUILD '%SDK_BUILD%' (must be core or full)"
+	EXIT /B 1
+)
+
 IF /I "%BUILD_TYPE%"=="debug" (
 	SET "CMAKE_BUILD_TYPE=Debug"
 ) ELSE IF /I "%BUILD_TYPE%"=="release" (
@@ -3551,9 +3600,9 @@ SET "ANDROID_ABI={0}"
 
 SET "BUILD_DIR=%HERE%\build\android\%BUILD_TYPE%"
 
-CALL :section "Android (%ANDROID_ABI%, %CMAKE_BUILD_TYPE%)"
+CALL :section "Android (%ANDROID_ABI%, %CMAKE_BUILD_TYPE%, %SDK_BUILD% SDK)"
 CALL :info "Configuring..."
-cmake -S "%HERE%" -B "%BUILD_DIR%" -DCMAKE_TOOLCHAIN_FILE="%TOOLCHAIN%" -DANDROID_ABI=%ANDROID_ABI% -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=%CMAKE_BUILD_TYPE% -G Ninja
+cmake -S "%HERE%" -B "%BUILD_DIR%" -DCMAKE_TOOLCHAIN_FILE="%TOOLCHAIN%" -DANDROID_ABI=%ANDROID_ABI% -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=%CMAKE_BUILD_TYPE% -DMD7_SDK_BUILD=%SDK_BUILD% -G Ninja
 IF !ERRORLEVEL! NEQ 0 EXIT /B 1
 
 cmake --build "%BUILD_DIR%" --parallel
@@ -3586,6 +3635,16 @@ GOTO :EOF
 :err
 echo !_RED![error] %~1!_RESET! 1>&2
 GOTO :EOF
+
+:: A full SDK can take many minutes to compile; core still compiles every layout assertion.
+:ask_sdk
+SET "SDK_BUILD="
+SET /P "SDK_BUILD=  Compile the full SDK, or only the core sources the TestSuit needs? [core/full] (core): "
+IF "!SDK_BUILD!"=="" SET "SDK_BUILD=core"
+IF /I "!SDK_BUILD!"=="core" GOTO :EOF
+IF /I "!SDK_BUILD!"=="full" GOTO :EOF
+CALL :warn "Answer core or full"
+GOTO :ask_sdk
 )BUILDCMD",
 		                                              Utils::Memory::Is32Bit() ? "armeabi-v7a" : "arm64-v8a"));
 	}
@@ -3597,6 +3656,9 @@ GOTO :EOF
 # Builds the TestSuit validation library for the SDK next to this script.
 #
 #   ./build.sh [--build debug|release] [--target dylib|theos]
+#
+# Asks whether to compile the full SDK or only the core sources the TestSuit calls into; every
+# layout assertion is checked either way. MD7_SDK_BUILD=core|full answers it when another script calls this.
 #
 # dylib needs Xcode command-line tools, cmake 3.22+. theos needs $THEOS set.
 set -euo pipefail
@@ -3662,11 +3724,24 @@ else
 	esac
 fi
 
+# A full SDK can take many minutes to compile; core still compiles every layout assertion.
+SDK_BUILD="${MD7_SDK_BUILD:-}"
+while [[ -z "$SDK_BUILD" ]]; do
+	read -rp "  Compile the full SDK, or only the core sources the TestSuit needs? [core/full] (core): " SDK_BUILD || true
+	SDK_BUILD="${SDK_BUILD:-core}"
+	case "$SDK_BUILD" in core|full) ;; *) warn "Answer core or full"; SDK_BUILD="" ;; esac
+done
+
+case "$SDK_BUILD" in
+	core|full) ;;
+	*) err "Invalid MD7_SDK_BUILD '$SDK_BUILD' (must be core or full)"; exit 1 ;;
+esac
+
 if [[ "$TARGET" == "dylib" ]]; then
 	if [[ "$BUILD_TYPE" == "debug" ]]; then CMAKE_BUILD_TYPE="Debug"; else CMAKE_BUILD_TYPE="Release"; fi
 	BUILD_DIR="$HERE/build/ios/$BUILD_TYPE"
 
-	section "iOS dylib (arm64, $CMAKE_BUILD_TYPE)"
+	section "iOS dylib (arm64, $CMAKE_BUILD_TYPE, $SDK_BUILD SDK)"
 	info "Configuring..."
 	cmake -S "$HERE" -B "$BUILD_DIR" \
 		-DCMAKE_SYSTEM_NAME=iOS \
@@ -3674,6 +3749,7 @@ if [[ "$TARGET" == "dylib" ]]; then
 		-DCMAKE_OSX_SYSROOT=iphoneos \
 		-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
 		-DCMAKE_BUILD_TYPE="$CMAKE_BUILD_TYPE" \
+		-DMD7_SDK_BUILD="$SDK_BUILD" \
 		-G Ninja
 
 	cmake --build "$BUILD_DIR" --parallel
@@ -3688,11 +3764,11 @@ if [[ -z "${THEOS:-}" ]]; then
 	exit 1
 fi
 
-section "Theos tweak"
+section "Theos tweak ($SDK_BUILD SDK)"
 if [[ "$BUILD_TYPE" == "debug" ]]; then
-	(cd "$HERE" && make package DEBUG=1)
+	(cd "$HERE" && make package DEBUG=1 MD7_SDK_BUILD="$SDK_BUILD")
 else
-	(cd "$HERE" && make package FINALPACKAGE=1)
+	(cd "$HERE" && make package FINALPACKAGE=1 MD7_SDK_BUILD="$SDK_BUILD")
 fi
 
 DEB=$(ls -t "$HERE/packages/"*.deb 2>/dev/null | head -1)
@@ -3726,9 +3802,9 @@ fi
 # invocation, so install is chained after package again here rather than reusing the build above.
 info "Installing..."
 if [[ "$BUILD_TYPE" == "debug" ]]; then
-	(cd "$HERE" && THEOS_DEVICE_IP="$device_ip" THEOS_DEVICE_PORT="$device_port" make package install DEBUG=1)
+	(cd "$HERE" && THEOS_DEVICE_IP="$device_ip" THEOS_DEVICE_PORT="$device_port" make package install DEBUG=1 MD7_SDK_BUILD="$SDK_BUILD")
 else
-	(cd "$HERE" && THEOS_DEVICE_IP="$device_ip" THEOS_DEVICE_PORT="$device_port" make package install FINALPACKAGE=1)
+	(cd "$HERE" && THEOS_DEVICE_IP="$device_ip" THEOS_DEVICE_PORT="$device_port" make package install FINALPACKAGE=1 MD7_SDK_BUILD="$SDK_BUILD")
 fi
 
 ok "Installed onto $device_ip:$device_port"
@@ -4517,7 +4593,15 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = MD7TestSuit
 
-MD7TestSuit_FILES = src/Validate.cpp src/Host.mm $(wildcard $(SDK_DIR)/SDK/*.cpp)
+# core compiles only the SDK sources the TestSuit calls into; Validate.cpp still checks every layout assertion.
+MD7_SDK_BUILD ?= full
+ifeq ($(MD7_SDK_BUILD),core)
+MD7_SDK_SOURCES = $(wildcard $(SDK_DIR)/SDK/Basic.cpp $(SDK_DIR)/SDK/{1} $(SDK_DIR)/SDK/{2})
+else
+MD7_SDK_SOURCES = $(wildcard $(SDK_DIR)/SDK/*.cpp)
+endif
+
+MD7TestSuit_FILES = src/Validate.cpp src/Host.mm $(MD7_SDK_SOURCES)
 
 MD7TestSuit_CCFLAGS = \
     -std=c++20 \
@@ -4535,7 +4619,9 @@ MD7TestSuit_FRAMEWORKS = Foundation
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 )THEOSMK",
-		                             GameName);
+		                             GameName,
+		                             CoreFunctions,
+		                             EngineFunctions);
 	}
 
 	{
