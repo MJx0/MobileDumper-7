@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <string>
 
 #include "../Unreal/Enums.h"
 
@@ -61,17 +62,26 @@ inline T DecryptIndexedIdentity(const FDecryptIndexedContext<T>& Context)
 	return Context.RawValue;
 }
 
-/// @brief A decryption hook for a name buffer of @p CharT, rewritten in place.
+/**
+ * @brief A hook that reads a name string of @p CharT from @p Address, at most @p Len characters.
+ *
+ * The hook does the read itself, so a cipher may combine bytes from anywhere or rebuild the
+ * characters from another source. It returns the decrypted string, already cut at the first
+ * NUL; decrypt before cutting, as ciphertext may hold a zero byte before the real end.
+ */
 template <typename CharT>
-using FDecryptBufferFn = std::function<void(CharT* Data, int32 Len)>;
+using FDecryptStringFn = std::function<std::basic_string<CharT>(uintptr_t Address, int32 Len)>;
 
-/// @brief Default hook, for a target that stores name characters in the clear.
+/// @brief Default hook, for a target that stores name characters in the clear. Defined in DecryptCallbacks.cpp.
 template <typename CharT>
-inline void DecryptBufferIdentity(CharT* Data, int32 Len)
-{
-	((void)Data);
-	((void)Len);
-}
+std::basic_string<CharT> DecryptStringIdentity(uintptr_t Address, int32 Len);
+
+template <>
+std::string DecryptStringIdentity<char>(uintptr_t Address, int32 Len);
+template <>
+std::u16string DecryptStringIdentity<char16_t>(uintptr_t Address, int32 Len);
+template <>
+std::u32string DecryptStringIdentity<char32_t>(uintptr_t Address, int32 Len);
 
 /**
  * @brief Per-offset value decryption hooks.
@@ -146,15 +156,15 @@ struct FDecryptCallbacks
 		FDecryptIndexedFn<uintptr_t> Entry = DecryptIndexedIdentity<uintptr_t>;
 	} NameStorage;
 
-	/// @brief Hooks for FNameEntry characters, decrypted in place.
+	/// @brief Hooks that read FNameEntry characters, given the address StringAddr resolved.
 	struct FStringCallbacks
 	{
-		/// @brief Decrypts a UTF-8 name buffer.
-		FDecryptBufferFn<char> UTF8 = DecryptBufferIdentity<char>;
-		/// @brief Decrypts a UTF-16 name buffer.
-		FDecryptBufferFn<char16_t> UTF16 = DecryptBufferIdentity<char16_t>;
-		/// @brief Decrypts a UTF-32 name buffer.
-		FDecryptBufferFn<char32_t> UTF32 = DecryptBufferIdentity<char32_t>;
+		/// @brief Reads and decrypts a UTF-8 name.
+		FDecryptStringFn<char> UTF8 = DecryptStringIdentity<char>;
+		/// @brief Reads and decrypts a UTF-16 name.
+		FDecryptStringFn<char16_t> UTF16 = DecryptStringIdentity<char16_t>;
+		/// @brief Reads and decrypts a UTF-32 name.
+		FDecryptStringFn<char32_t> UTF32 = DecryptStringIdentity<char32_t>;
 	} String;
 
 	/// @brief Hooks for a legacy indirect name array.

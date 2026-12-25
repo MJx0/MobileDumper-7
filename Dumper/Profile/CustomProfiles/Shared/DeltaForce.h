@@ -19,14 +19,14 @@ public:
 
 	void OverrideDecryptCallbacks(FDecryptCallbacks& Callbacks) const override
 	{
-		Callbacks.String.UTF8 = [](char* Data, int32 Len)
+		Callbacks.String.UTF8 = [](uintptr_t Address, int32 Len)
 		{
-			DecryptFNameUTF8(Data, Len);
+			return MD7::Globals::GMemory->ReadUTF8(Address, Len, [](char* Data, int32 Count) { DecryptFNameUTF8(Data, Count); });
 		};
 
-		Callbacks.String.UTF16 = [](char16_t* Data, int32 Len)
+		Callbacks.String.UTF16 = [](uintptr_t Address, int32 Len)
 		{
-			DecryptFNameUTF16(Data, Len);
+			return MD7::Globals::GMemory->ReadUTF16(Address, Len, [](char16_t* Data, int32 Count) { DecryptFNameUTF16(Data, Count); });
 		};
 	}
 

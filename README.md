@@ -169,13 +169,13 @@ the game actually encrypts.
 | `UObject` | `Flags`, `Index`, `Class`, `Outer` |
 | `UProperty`/`FProperty` | `ArrayDim`, `ElementSize`, `PropertyFlags`, `Offset_Internal` |
 | `NameStorage` | `Chunk`, `Entry` — chunk/block and name entry addresses, shared by both name layouts |
-| `String` | `UTF8`, `UTF16`, `UTF32` — the name characters |
+| `String` | `UTF8`, `UTF16`, `UTF32` — read and decrypt a name's characters from the address `StringAddr` resolved, so they may come from anywhere |
 | `NameArray` | `NumElements`, `FNameEntry.Index` |
 | `NamePool` | `MaxChunkIndex`, `ByteCursor`, `FNameEntry.Header`, `FNameEntry.StringAddr` — resolves where an entry's characters actually live, for pools that store them out of line |
 | `FixedObjects` | `Objects`, `NumObjects`, `MaxObjects`, `FUObjectItem.Object` |
 | `ChunkedObjects` | `Objects`, `Chunk`, `NumElements`, `MaxElements`, `MaxChunks`, `NumChunks`, `FUObjectItem.Object` |
 
-A FDecryptCallbacks hook can decrypt one value, one array entry, or a block of name characters.
+A FDecryptCallbacks hook can decrypt one value, one array entry, or read and decrypt a name's characters.
 
 ```cpp
 void OverrideDecryptCallbacks(FDecryptCallbacks& Callbacks) const override
@@ -194,17 +194,20 @@ void OverrideDecryptCallbacks(FDecryptCallbacks& Callbacks) const override
         return Utils::Memory::Ror(Context.RawValue, Shift);
     };
 
-    // string
-    Callbacks.String.UTF8 = [](char* Data, int32 Len)
+    // string, read and decrypted in one step
+    Callbacks.String.UTF8 = [](uintptr_t Address, int32 Len) -> std::string
     {
-        for (int32_t i = 0; i + 1 < Len; i += 2)
+        return GMemory->ReadUTF8(Address, Len, [](char* Data, int32 Count)
         {
-            const uint16_t Swapped = Utils::Memory::Swap(*reinterpret_cast<uint16_t*>(Data + i));
-            std::memcpy(Data + i, &Swapped, sizeof(Swapped));
-        }
+            for (int32_t i = 0; i + 1 < Count; i += 2)
+            {
+                const uint16_t Swapped = Utils::Memory::Swap(*reinterpret_cast<uint16_t*>(Data + i));
+                std::memcpy(Data + i, &Swapped, sizeof(Swapped));
+            }
 
-        for (int32_t i = 0; i < Len; i++)
-            Data[i] = static_cast<char>(Data[i] ^ 0x5A);
+            for (int32_t i = 0; i < Count; i++)
+                Data[i] = static_cast<char>(Data[i] ^ 0x5A);
+        });
     };
 
     // one value

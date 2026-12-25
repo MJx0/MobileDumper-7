@@ -365,10 +365,7 @@ namespace LayoutDetection
 			if (Readable <= 0)
 				return {};
 
-			// Decrypt must run before ReadUTF8's own NUL-truncation: ciphertext is as likely as
-			// not to contain a 0x00 byte before the real end of the name, which would otherwise
-			// truncate it short of NameLen on the still-encrypted bytes.
-			std::string Str = MD7::Globals::GMemory->ReadUTF8(StringAddr, Readable, MD7::Globals::GDecryptCallbacks.String.UTF8);
+			std::string Str = MD7::Globals::GDecryptCallbacks.String.UTF8(StringAddr, Readable);
 			if (Str.empty())
 				return {};
 
@@ -390,23 +387,13 @@ namespace LayoutDetection
 				if (!IsReadable(StringAddr, static_cast<size_t>(NameLen) * sizeof(char16_t)))
 					return false;
 
-				std::u16string Str = MD7::Globals::GMemory->ReadUTF16(StringAddr, NameLen);
-				if (Str.empty())
-					return false;
-
-				MD7::Globals::GDecryptCallbacks.String.UTF16(Str.data(), static_cast<int32>(Str.length()));
-				return true;
+				return !MD7::Globals::GDecryptCallbacks.String.UTF16(StringAddr, NameLen).empty();
 			}
 
 			if (!IsReadable(StringAddr, static_cast<size_t>(NameLen) * sizeof(char32_t)))
 				return false;
 
-			std::u32string Str = MD7::Globals::GMemory->ReadUTF32(StringAddr, NameLen);
-			if (Str.empty())
-				return false;
-
-			MD7::Globals::GDecryptCallbacks.String.UTF32(Str.data(), static_cast<int32>(Str.length()));
-			return true;
+			return !MD7::Globals::GDecryptCallbacks.String.UTF32(StringAddr, NameLen).empty();
 		}
 
 		/*

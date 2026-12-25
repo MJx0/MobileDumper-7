@@ -400,20 +400,15 @@ public:
 		if (StrLen <= 0 || StrLen > MD7::Globals::GSettings.General.MaxFNameLen || (IsWide && DisableWideNameEntry()))
 			return std::wstring();
 
-		// A pool entry knows its length; the array layout reads up to a terminator, so only its first character is certain.
-		const size_t CharSize  = !IsWide ? sizeof(char) : (InternalSettings::bUseChar16String ? sizeof(char16_t) : sizeof(char32_t));
-		const size_t CharCount = NamesLayout->GetType() == ENamesType::Pool ? static_cast<size_t>(StrLen) : 1;
-
-		if (!MD7::Globals::GMemory->IsAddressReadable(StrAddr, CharCount * CharSize))
-			return std::wstring();
-
+		// The string hooks read the characters themselves, which need not live at StrAddr, so an unreadable
+		// string is reported by an empty result instead of a range check here.
 		std::wstring Result;
 
 		if (IsWide)
 		{
 			if (!InternalSettings::bUseChar16String)
 			{
-				std::u32string Str = MD7::Globals::GMemory->ReadUTF32(StrAddr, StrLen, MD7::Globals::GDecryptCallbacks.String.UTF32);
+				std::u32string Str = MD7::Globals::GDecryptCallbacks.String.UTF32(StrAddr, StrLen);
 
 				if (!Str.empty())
 				{
@@ -422,7 +417,7 @@ public:
 			}
 			else
 			{
-				std::u16string Str = MD7::Globals::GMemory->ReadUTF16(StrAddr, StrLen, MD7::Globals::GDecryptCallbacks.String.UTF16);
+				std::u16string Str = MD7::Globals::GDecryptCallbacks.String.UTF16(StrAddr, StrLen);
 
 				if (!Str.empty())
 				{
@@ -432,7 +427,7 @@ public:
 		}
 		else
 		{
-			std::string Str = MD7::Globals::GMemory->ReadUTF8(StrAddr, StrLen, MD7::Globals::GDecryptCallbacks.String.UTF8);
+			std::string Str = MD7::Globals::GDecryptCallbacks.String.UTF8(StrAddr, StrLen);
 
 			if (!Str.empty())
 			{

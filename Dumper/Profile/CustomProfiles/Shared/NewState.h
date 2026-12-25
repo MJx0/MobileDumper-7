@@ -37,14 +37,14 @@ public:
 			return DecryptXignPtrProperty(Context.Address);
 		};
 
-		Callbacks.String.UTF8 = [this](char* Data, int32 Len)
+		Callbacks.String.UTF8 = [this](uintptr_t Address, int32 Len)
 		{
-			DecryptFNameUTF8(Data, Len);
+			return MD7::Globals::GMemory->ReadUTF8(Address, Len, [this](char* Data, int32 Count) { DecryptFNameUTF8(Data, Count); });
 		};
 
-		Callbacks.String.UTF16 = [this](char16_t* Data, int32 Len)
+		Callbacks.String.UTF16 = [this](uintptr_t Address, int32 Len)
 		{
-			DecryptFNameUTF16(Data, Len);
+			return MD7::Globals::GMemory->ReadUTF16(Address, Len, [this](char16_t* Data, int32 Count) { DecryptFNameUTF16(Data, Count); });
 		};
 	}
 
