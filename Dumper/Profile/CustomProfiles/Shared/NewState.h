@@ -15,11 +15,6 @@ public:
 		return {"com.pubg.newstate", "com.pubg.newstate.samsung"};
 	}
 
-	/*void OverrideSettings(FSettings &Settings) const override
-	{
-	    Settings.Debug.bGenerateAssertionFile = false;
-	}*/
-
 	void OverrideDecryptCallbacks(FDecryptCallbacks& Callbacks) const override
 	{
 		Callbacks.UObject.Index = [this](const FDecryptContext<int32>& Context)
@@ -85,29 +80,20 @@ public:
 	if (!Data || Len <= 0)
 		return;
 
-	uint64_t Key = {};
+	uint64_t Key = 0x{:X}ULL;
 
 	for (int32_t i = 0; i < Len; ++i)
 	{{
-		uint8_t Char = static_cast<uint8_t>(Data[i]);
+		const uint8_t Char = static_cast<uint8_t>(Data[i]);
 
-		Char = static_cast<uint8_t>(
-		    (((Char >> 1) & 7) |
-		     ((Char & 1) << 3) |
-		     (((Char >> 1) & 8) << 4) |
-		     ((Char >> 5) << 4)) -
-		    static_cast<uint8_t>(Key));
+		Data[i] = static_cast<char>(static_cast<uint8_t>(
+		    (((Char >> 3) & 1) | ((Char & 7) << 1) | ((((Char >> 3) & 0xE) | (Char >> 7)) << 4)) -
+		    static_cast<uint8_t>(Key)));
 
-		Data[i] = static_cast<char>(Char);
+		const uint32_t Mid = static_cast<uint32_t>(Key >> 8) & 0xFFFFFF;
 
-		uint32_t Key32 = static_cast<uint32_t>(Key);
-
-		Key += ((((Key32 >> 13) | (static_cast<uint8_t>(Key >> 8))) & 3) |
-		        (((Key32 >> 22) & 0x1C) << 3) |
-		        (((Key32 >> 27) & 0x1F) << 3)) ^
-		       0x91;
-
-		Key = (Key >> 56) | (Key << 8);
+		Key += (((Mid | (Mid << 5)) & 0xF8) | (((static_cast<uint32_t>(Key >> 29) & 7) | (static_cast<uint32_t>(Key) >> 24)) & 3)) ^ 0x6F;
+		Key  = (Key >> 56) | (Key << 8);
 	}}
 }})",
 			                                                                             kFNameKey);
@@ -116,30 +102,21 @@ public:
 	if (!Data || Len <= 0)
 		return;
 
-	uint64_t Key = {};
+	uint64_t Key = 0x{:X}ULL;
 
 	for (int32_t i = 0; i < Len; ++i)
 	{{
-		uint16_t Char   = static_cast<uint16_t>(Data[i]);
-		uint8_t LowByte = static_cast<uint8_t>(Char);
+		const uint16_t Char   = static_cast<uint16_t>(Data[i]);
+		const uint8_t LowByte = static_cast<uint8_t>(Char);
 
-		LowByte = static_cast<uint8_t>(
-		    (((LowByte >> 1) & 7) |
-		     ((LowByte & 1) << 3) |
-		     (((LowByte >> 1) & 8) << 4) |
-		     ((LowByte >> 5) << 4)) -
-		    static_cast<uint8_t>(Key));
+		Data[i] = static_cast<char16_t>((Char & 0xFF00) | static_cast<uint8_t>(
+		    (((LowByte >> 3) & 1) | ((LowByte & 7) << 1) | ((((LowByte >> 3) & 0xE) | (LowByte >> 7)) << 4)) -
+		    static_cast<uint8_t>(Key)));
 
-		Data[i] = static_cast<char16_t>((Char & 0xFF00) | LowByte);
+		const uint32_t Mid = static_cast<uint32_t>(Key >> 8) & 0xFFFFFF;
 
-		uint32_t Key32 = static_cast<uint32_t>(Key);
-
-		Key += ((((Key32 >> 13) | (static_cast<uint8_t>(Key >> 8))) & 3) |
-		        (((Key32 >> 22) & 0x1C) << 3) |
-		        (((Key32 >> 27) & 0x1F) << 3)) ^
-		       0x91;
-
-		Key = (Key >> 56) | (Key << 8);
+		Key += (((Mid | (Mid << 5)) & 0xF8) | (((static_cast<uint32_t>(Key >> 29) & 7) | (static_cast<uint32_t>(Key) >> 24)) & 3)) ^ 0x6F;
+		Key  = (Key >> 56) | (Key << 8);
 	}}
 }})",
 			                                                                              kFNameKey);
@@ -191,7 +168,7 @@ private:
 	// Encryption Keys
 	static constexpr uint32 kXignPropertyKey32 = 0xB5C76D21;
 	static constexpr uint64 kXignPropertyKey64 = 0xD2CA397CEA681802;
-	static constexpr uint64 kFNameKey          = 354233679;
+	static constexpr uint64 kFNameKey          = 0xFFFFFFFFEBE3D3B1;
 	static constexpr uint64 kFNameKeySamsung   = 739036228;
 
 	enum class GameVariant : uint
@@ -251,25 +228,16 @@ private:
 
 			for (int32_t i = 0; i < Len; ++i)
 			{
-				uint8_t Char = static_cast<uint8_t>(Data[i]);
+				const uint8 Char = static_cast<uint8>(Data[i]);
 
-				Char = static_cast<uint8_t>(
-				    (((Char >> 1) & 7) |
-				     ((Char & 1) << 3) |
-				     (((Char >> 1) & 8) << 4) |
-				     ((Char >> 5) << 4)) -
-				    static_cast<uint8_t>(Key));
+				Data[i] = static_cast<char>(static_cast<uint8>(
+				    (((Char >> 3) & 1) | ((Char & 7) << 1) | ((((Char >> 3) & 0xE) | (Char >> 7)) << 4)) -
+				    static_cast<uint8>(Key)));
 
-				Data[i] = static_cast<char>(Char);
+				const uint32 Mid = static_cast<uint32>(Key >> 8) & 0xFFFFFF;
 
-				uint32_t Key32 = static_cast<uint32_t>(Key);
-
-				Key += ((((Key32 >> 13) | (static_cast<uint8_t>(Key >> 8))) & 3) |
-				        (((Key32 >> 22) & 0x1C) << 3) |
-				        (((Key32 >> 27) & 0x1F) << 3)) ^
-				       0x91;
-
-				Key = Utils::Memory::Ror(uint64_t(Key), 56);
+				Key += (((Mid | (Mid << 5)) & 0xF8) | (((static_cast<uint32>(Key >> 29) & 7) | (static_cast<uint32>(Key) >> 24)) & 3)) ^ 0x6F;
+				Key  = Utils::Memory::Ror(Key, 56);
 			}
 		}
 		else if (GetGameVariant() == NewStateProfile::GameVariant::Samsung)
@@ -295,26 +263,17 @@ private:
 		
 			for (int32_t i = 0; i < Len; ++i)
 			{
-				uint16_t Char   = static_cast<uint16_t>(Data[i]);
-				uint8_t LowByte = static_cast<uint8_t>(Char);
+				const uint16 Char   = static_cast<uint16>(Data[i]);
+				const uint8 LowByte = static_cast<uint8>(Char);
 
-				LowByte = static_cast<uint8_t>(
-				    (((LowByte >> 1) & 7) |
-				     ((LowByte & 1) << 3) |
-				     (((LowByte >> 1) & 8) << 4) |
-				     ((LowByte >> 5) << 4)) -
-				    static_cast<uint8_t>(Key));
+				Data[i] = static_cast<char16_t>((Char & 0xFF00) | static_cast<uint8>(
+				    (((LowByte >> 3) & 1) | ((LowByte & 7) << 1) | ((((LowByte >> 3) & 0xE) | (LowByte >> 7)) << 4)) -
+				    static_cast<uint8>(Key)));
 
-				Data[i] = static_cast<char16_t>((Char & 0xFF00) | LowByte);
+				const uint32 Mid = static_cast<uint32>(Key >> 8) & 0xFFFFFF;
 
-				uint32_t Key32 = static_cast<uint32_t>(Key);
-
-				Key += ((((Key32 >> 13) | (static_cast<uint8_t>(Key >> 8))) & 3) |
-				        (((Key32 >> 22) & 0x1C) << 3) |
-				        (((Key32 >> 27) & 0x1F) << 3)) ^
-				       0x91;
-
-				Key = Utils::Memory::Ror(uint64_t(Key), 56);
+				Key += (((Mid | (Mid << 5)) & 0xF8) | (((static_cast<uint32>(Key >> 29) & 7) | (static_cast<uint32>(Key) >> 24)) & 3)) ^ 0x6F;
+				Key  = Utils::Memory::Ror(Key, 56);
 			}
 		}
 		else if (GetGameVariant() == NewStateProfile::GameVariant::Samsung)
