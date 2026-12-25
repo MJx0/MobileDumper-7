@@ -127,6 +127,8 @@ IF "!PLATFORM!"=="" (
     IF !ERRORLEVEL! EQU 2 EXIT /B 0
     IF !ERRORLEVEL! EQU 1 SET "PLATFORM=Android"
 )
+:: CHOICE returns 255 when it can't read a key, e.g. without a console.
+IF "!PLATFORM!"=="" ( CALL :err "Invalid selection" & EXIT /B 1 )
 
 :: Resolve --type now that platform is known
 SET "TARGET="
@@ -158,6 +160,7 @@ IF "!TARGET!"=="" (
     IF !ERRORLEVEL! EQU 2 SET "TARGET=exe"
     IF !ERRORLEVEL! EQU 1 SET "TARGET=lib"
 )
+IF "!TARGET!"=="" ( CALL :err "Invalid selection" & EXIT /B 1 )
 
 :: Build type
 IF "!BTYPE!"=="" (
@@ -196,6 +199,7 @@ IF "!ARCH!"=="" (
     IF !ERRORLEVEL! EQU 2 SET "ARCH=arm32"
     IF !ERRORLEVEL! EQU 1 SET "ARCH=arm64"
 )
+IF "!ARCH!"=="" ( CALL :err "Invalid selection" & EXIT /B 1 )
 
 CALL :build_android "!TARGET!"
 IF !ERRORLEVEL! NEQ 0 EXIT /B 1
