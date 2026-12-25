@@ -5,7 +5,8 @@ IF "%~1"=="--md7-inner" (
     GOTO :main
 )
 
-cmd /c ""%~f0" --md7-inner %*"
+:: Through call: a bare cmd /c drops an EXIT /B code raised inside a parenthesized block.
+cmd /c "call "%~f0" --md7-inner %*"
 SET "_MD7_EC=%ERRORLEVEL%"
 IF NOT DEFINED MD7_NO_PAUSE (
     echo.
