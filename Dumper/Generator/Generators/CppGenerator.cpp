@@ -3261,6 +3261,9 @@ namespace
 					return true;
 			}
 
+			if (Elapsed == 0)
+				Host::Log("Waiting up to %ds for the engine module and GObjects", TimeoutSeconds);
+
 			std::this_thread::sleep_for(std::chrono::seconds(2));
 		}
 
@@ -3284,10 +3287,18 @@ namespace
 		}
 
 		// A freshly launched game has objects before it has an engine; give it time so the engine checks run.
-		for (int32_t Elapsed = 0; Elapsed < 60 && !IsPlausibleObject(SDK::UEngine::GetEngine()); Elapsed += 2)
+		if (!IsPlausibleObject(SDK::UEngine::GetEngine()))
 		{
-			std::this_thread::sleep_for(std::chrono::seconds(2));
-			Host::RefreshReadableRanges();
+			Host::Log("Waiting up to 60s for the engine object");
+
+			for (int32_t Elapsed = 0; Elapsed < 60 && !IsPlausibleObject(SDK::UEngine::GetEngine()); Elapsed += 2)
+			{
+				std::this_thread::sleep_for(std::chrono::seconds(2));
+				Host::RefreshReadableRanges();
+			}
+
+			if (!IsPlausibleObject(SDK::UEngine::GetEngine()))
+				Host::Log("No engine object after 60s, running the checks without it");
 		}
 
 		const auto ChecksStart = StartTime + std::chrono::seconds(MD7_START_DELAY);
