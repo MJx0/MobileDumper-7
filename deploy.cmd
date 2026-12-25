@@ -124,6 +124,10 @@ IF "!NEED_BUILD!"=="1" (
 	CALL :info "Building (%ARCH%, %BUILD_TYPE%)..."
 	SET "MD7_NO_PAUSE=1"
 	CALL "%HERE%\build.cmd" --platform android --target exe --build %BUILD_TYPE% --arch %ARCH%
+	IF !ERRORLEVEL! NEQ 0 (
+		CALL :err "Build failed - see above"
+		EXIT /B 1
+	)
 	IF NOT EXIST "%LOCAL_EXE%" (
 		CALL :err "Build finished but %LOCAL_EXE% still isn't there"
 		EXIT /B 1
