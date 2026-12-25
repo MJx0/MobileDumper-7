@@ -28,6 +28,8 @@ SET "_RESET=%ESC%[0m"
 :: -- Script directory ----------------------------------------------------------
 SET "SCRIPT_DIR=%~dp0"
 IF "%SCRIPT_DIR:~-1%"=="\" SET "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
+:: cmake --preset reads CMakePresets.json from the working directory.
+cd /d "%SCRIPT_DIR%"
 
 :: -- Project name from CMakeLists.txt -----------------------------------------
 SET "TARGET_NAME="

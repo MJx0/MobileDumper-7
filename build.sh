@@ -116,6 +116,8 @@ build_dir_for() {
 }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# cmake --preset reads CMakePresets.json from the working directory.
+cd "${SCRIPT_DIR}"
 
 TARGET_NAME=$(grep -m1 '^project(' "${SCRIPT_DIR}/CMakeLists.txt" | sed 's/project(\([^ )]*\).*/\1/')
 if [[ -z "${TARGET_NAME}" ]]; then
