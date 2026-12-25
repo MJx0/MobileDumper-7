@@ -3589,7 +3589,7 @@ void FInSDKOffsets::InitWeakObjectPtrSize()
 void FInSDKOffsets::InitObjectItemSerialNumber()
 {
 	/* ---- Detection tuning ---- */
-	constexpr int32 kMaxObjectsToScan = 40000; // objects visited, spread across the whole array
+	constexpr int32 kMaxObjectsToScan = 40000; // objects visited per pass, spread across the whole array
 	constexpr int32 kMaxSamples       = 256;   // weak pointers compared against their items
 	constexpr int32 kMinSamples       = 16;    // fewer would leave a match to chance
 	constexpr int32 kMinMatchPercent  = 95;    // an object destroyed since leaves a stale weak pointer behind
@@ -3717,9 +3717,15 @@ void FInSDKOffsets::InitObjectItemSerialNumber()
 			Samples.push_back(Sample);
 	};
 
-	// Sampled across the whole array: the low indices are engine classes and CDOs, whose weak pointers are mostly unset.
-	for (int32 Index = 0; Index < NumObjects && static_cast<int32>(Samples.size()) < kMaxSamples; Index += Stride)
+	/* Sampled across the whole array: the low indices are engine classes and CDOs, whose weak pointers are mostly unset.
+	   Each later pass visits the objects the earlier ones stepped over, for games where few weak pointers are set. */
+	const int32 PerPass = (NumObjects + Stride - 1) / Stride;
+	for (int32 Visit = 0; Visit < PerPass * Stride && static_cast<int32>(Samples.size()) < kMaxSamples; Visit++)
 	{
+		const int32 Index = (Visit % PerPass) * Stride + Visit / PerPass;
+		if (Index >= NumObjects)
+			continue;
+
 		const UEObject Instance = ObjectArray::GetByIndex(Index);
 		if (!Instance)
 			continue;
