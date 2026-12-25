@@ -373,6 +373,10 @@ struct FSettings
 		/// builds into a library you load into the live game to check the generated
 		/// SDK against the running process.
 		bool bGenerateSDKCompilationTest = true;
+
+		/// Seconds from the TestSuit loading to its first check. Injected at launch, it is up before the
+		/// game has loaded a level or its data tables; time spent waiting for the engine counts toward it.
+		int32 TestSuitStartDelay = 90;
 	} CppGenerator;
 
 	struct MappingGenerator

@@ -357,7 +357,13 @@ running game. The `TestSuit` purpose is to check that the SDK's layout is intern
 | ProcessEvent | `UFunction::NumParams` and `ParamSize` match `Add_IntInt`, and calling it through `ProcessEvent` returns the right sum, which proves the vtable index |
 
 A failed check is logged as one `[FAIL]` line rather than crashing the run. The log ends with
-either `ALL N CHECKS PASSED` or `N OF M CHECKS FAILED`.
+either `ALL N CHECKS PASSED` or `N OF M CHECKS FAILED`. If the engine isn't ready within 180
+seconds, the `TestSuit` logs that there is nothing to validate and runs no checks.
+
+The checks start `GSettings.CppGenerator.TestSuitStartDelay` seconds (90 by default) after the
+`TestSuit` loads, so a game it was injected into at launch has time to load its first level and data
+tables. Time spent waiting for the engine counts toward it. To change it for one build without a new
+dump, configure with `-DMD7_START_DELAY=<seconds>`.
 
 - **Android** — build with `TestSuit/build.sh` (or `build.cmd` on Windows) to get a `.so`. Clean
   up with `clean.sh`/`clean.cmd`.

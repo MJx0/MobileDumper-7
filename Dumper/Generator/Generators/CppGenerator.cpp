@@ -3235,6 +3235,10 @@ namespace
 		Host::Log("  [FAIL]  %-46s Faulted - See the last line above for how far it got", What);
 	}
 
+	// Seconds from load to the first check. Injected at launch, the TestSuit is up long before the
+	// game has loaded a level or its data tables; time spent waiting for the engine counts toward it.
+)VALIDATE" << fmt::format("#ifndef MD7_START_DELAY\n#define MD7_START_DELAY {}\n#endif\n", MD7::Globals::GSettings.CppGenerator.TestSuitStartDelay) << R"VALIDATE(
+
 	// Waits for the module to load and GObjects to populate, polling rather than one fixed sleep.
 	bool WaitForEngine(int32_t TimeoutSeconds)
 	{
@@ -3258,6 +3262,8 @@ namespace
 
 	void RunSuite()
 	{
+		const auto StartTime = std::chrono::steady_clock::now();
+
 		Host::Log("%s", kDivider);
 		Host::Log("  SDK VALIDATION — %s", MD7_TARGET_PACKAGE);
 		Host::Log("%s", kDivider);
@@ -3275,6 +3281,13 @@ namespace
 		{
 			std::this_thread::sleep_for(std::chrono::seconds(2));
 			Host::RefreshReadableRanges();
+		}
+
+		const auto ChecksStart = StartTime + std::chrono::seconds(MD7_START_DELAY);
+		if (std::chrono::steady_clock::now() < ChecksStart)
+		{
+			Host::Log("Waiting %llds for the game to finish loading", static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(ChecksStart - std::chrono::steady_clock::now()).count()));
+			std::this_thread::sleep_until(ChecksStart);
 		}
 
 		Host::RefreshReadableRanges();
@@ -3353,9 +3366,12 @@ target_include_directories(MD7TestSuit PRIVATE
 
 target_compile_features(MD7TestSuit PRIVATE cxx_std_20)
 
+set(MD7_START_DELAY {1} CACHE STRING "Seconds from load to the first check, so a game injected at launch can finish loading")
+
 target_compile_definitions(MD7TestSuit PRIVATE
 	MD7_TARGET_PACKAGE="{0}"
-	MD7_LOG_TAG="MD7TestSuit")
+	MD7_LOG_TAG="MD7TestSuit"
+	MD7_START_DELAY=${{MD7_START_DELAY}})
 
 # Needed by the generated SDK: offsetof on non-standard-layout types, narrowing enum values,
 # and deliberately-unused padding fields that only exist to preserve struct layout.
@@ -3371,7 +3387,8 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
 	target_link_libraries(MD7TestSuit PRIVATE "-framework Foundation")
 endif()
 )CMAKE",
-		                         GameName);
+		                         GameName,
+		                         MD7::Globals::GSettings.CppGenerator.TestSuitStartDelay);
 	}
 
 #ifdef __ANDROID__
