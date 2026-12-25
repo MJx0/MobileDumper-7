@@ -231,9 +231,7 @@ std::unordered_map<std::string, uintptr_t> OffsetFinder::FindStaticOffsets(const
 			                                            ? MD7::Globals::GDecryptCallbacks.Statics.GEngine
 			                                            : MD7::Globals::GDecryptCallbacks.Statics.GWorld;
 
-			using FDecryptFnPtr            = uintptr_t (*)(const FDecryptContext<uintptr_t>&);
-			const FDecryptFnPtr* AsPlainFn = Decrypt.target<FDecryptFnPtr>();
-			const bool bHasRealDecrypt     = !AsPlainFn || *AsPlainFn != &DecryptIdentity<uintptr_t>;
+			const bool bHasRealDecrypt = !IsDecryptIdentity(Decrypt);
 
 			if (bHasRealDecrypt)
 			{

@@ -234,6 +234,14 @@ struct FSettings
 				std::string Outer = "";
 			} UObject;
 
+			struct FWeakObjectPtrAccessors
+			{
+				/// Body of @c FWeakObjectPtr::GetObjectIndex().
+				std::string ObjectIndex = "";
+				/// Body of @c FWeakObjectPtr::GetObjectSerialNumber().
+				std::string ObjectSerialNumber = "";
+			} WeakObjectPtr;
+
 			struct FUStructAccessors
 			{
 				/// Body of @c UStruct::GetSuperStruct().

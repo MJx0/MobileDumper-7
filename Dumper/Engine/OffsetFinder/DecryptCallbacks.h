@@ -36,6 +36,15 @@ inline T DecryptIdentity(const FDecryptContext<T>& Context)
 	return Context.RawValue;
 }
 
+/// @brief Whether @p Fn is still the @ref DecryptIdentity default, ie. no profile replaced it.
+template <typename T>
+inline bool IsDecryptIdentity(const FDecryptFn<T>& Fn)
+{
+	using FDecryptFnPtr            = T (*)(const FDecryptContext<T>&);
+	const FDecryptFnPtr* AsPlainFn = Fn.template target<FDecryptFnPtr>();
+	return AsPlainFn && *AsPlainFn == &DecryptIdentity<T>;
+}
+
 /**
  * @brief What an indexed decryption hook is handed: as @ref FDecryptContext, plus the position of
  * this element within the series it belongs to, for a cipher that is keyed by it.
@@ -133,6 +142,21 @@ struct FDecryptCallbacks
 		/// @brief Decrypts an outer UObject pointer.
 		FDecryptFn<uintptr_t> Outer = DecryptIdentity<uintptr_t>;
 	} UObject;
+
+	/**
+	 * @brief Hooks for FWeakObjectPtr fields.
+	 *
+	 * A wider encoding can spread both values over the whole struct, so @ref FDecryptContext::Address
+	 * is the FWeakObjectPtr's own address for both hooks. @ref FDecryptContext::RawValue is the field
+	 * at its stock offset: ObjectIndex at +0x0, ObjectSerialNumber at +0x4.
+	 */
+	struct FWeakObjectPtrCallbacks
+	{
+		/// @brief Decrypts the referenced object's index.
+		FDecryptFn<int32> ObjectIndex = DecryptIdentity<int32>;
+		/// @brief Decrypts the serial number checked against the object's item.
+		FDecryptFn<int32> ObjectSerialNumber = DecryptIdentity<int32>;
+	} WeakObjectPtr;
 
 	/// @brief Hooks for UStruct fields.
 	struct FUStructCallbacks

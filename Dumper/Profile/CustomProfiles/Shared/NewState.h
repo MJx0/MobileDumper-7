@@ -32,6 +32,16 @@ public:
 			return DecryptXignPtrProperty(Context.Address);
 		};
 
+		Callbacks.WeakObjectPtr.ObjectIndex = [this](const FDecryptContext<int32>& Context)
+		{
+			return IsWeakObjectPtrEncrypted() ? DecryptXignWeakPart(Context.Address, kXignWeakKey32, 6) : Context.RawValue;
+		};
+
+		Callbacks.WeakObjectPtr.ObjectSerialNumber = [this](const FDecryptContext<int32>& Context)
+		{
+			return IsWeakObjectPtrEncrypted() ? DecryptXignWeakPart(Context.Address + 0xC, kXignPropertyKey32, 7) : Context.RawValue;
+		};
+
 		Callbacks.String.UTF8 = [this](uintptr_t Address, int32 Len)
 		{
 			return MD7::Globals::GMemory->ReadUTF8(Address, Len, [this](char* Data, int32 Count) { DecryptFNameUTF8(Data, Count); });
@@ -73,6 +83,32 @@ public:
 
 		Settings.CppGenerator.EngineFieldAccessors.UObject.Outer = XignPtrBody;
 		Utils::String::ReplaceAll(Settings.CppGenerator.EngineFieldAccessors.UObject.Outer, "$FIELD$", "Outer");
+
+		// The weak pointer's size is unknown until offsets are found, so the SDK checks it itself.
+		const std::string XignWeakBody = R"({
+	if constexpr (sizeof(*this) < 0x18)
+		return $FIELD$;
+
+	const uint32* Values = reinterpret_cast<const uint32*>(this) + $WORD$;
+
+	if (!Values[0] && !Values[1] && !Values[2])
+		return 0;
+
+	const uint32 KeyPart = Values[2] ^ Values[1] ^ $KEY$u;
+	return static_cast<int32>(Values[0] ^ ((KeyPart >> $ROR$) | (KeyPart << (32 - $ROR$))));
+})";
+
+		Settings.CppGenerator.EngineFieldAccessors.WeakObjectPtr.ObjectIndex = XignWeakBody;
+		Utils::String::ReplaceAll(Settings.CppGenerator.EngineFieldAccessors.WeakObjectPtr.ObjectIndex, "$FIELD$", "ObjectIndex");
+		Utils::String::ReplaceAll(Settings.CppGenerator.EngineFieldAccessors.WeakObjectPtr.ObjectIndex, "$WORD$", "0");
+		Utils::String::ReplaceAll(Settings.CppGenerator.EngineFieldAccessors.WeakObjectPtr.ObjectIndex, "$KEY$", fmt::format("0x{:X}", kXignWeakKey32));
+		Utils::String::ReplaceAll(Settings.CppGenerator.EngineFieldAccessors.WeakObjectPtr.ObjectIndex, "$ROR$", "6");
+
+		Settings.CppGenerator.EngineFieldAccessors.WeakObjectPtr.ObjectSerialNumber = XignWeakBody;
+		Utils::String::ReplaceAll(Settings.CppGenerator.EngineFieldAccessors.WeakObjectPtr.ObjectSerialNumber, "$FIELD$", "ObjectSerialNumber");
+		Utils::String::ReplaceAll(Settings.CppGenerator.EngineFieldAccessors.WeakObjectPtr.ObjectSerialNumber, "$WORD$", "3");
+		Utils::String::ReplaceAll(Settings.CppGenerator.EngineFieldAccessors.WeakObjectPtr.ObjectSerialNumber, "$KEY$", fmt::format("0x{:X}", kXignPropertyKey32));
+		Utils::String::ReplaceAll(Settings.CppGenerator.EngineFieldAccessors.WeakObjectPtr.ObjectSerialNumber, "$ROR$", "7");
 
 		if (GetGameVariant() == NewStateProfile::GameVariant::Default)
 		{
@@ -168,6 +204,7 @@ private:
 	// Encryption Keys
 	static constexpr uint32 kXignPropertyKey32 = 0xB5C76D21;
 	static constexpr uint64 kXignPropertyKey64 = 0xD2CA397CEA681802;
+	static constexpr uint32 kXignWeakKey32     = 0xB9702B7D;
 	static constexpr uint64 kFNameKey          = 0xFFFFFFFFEBE3D3B1;
 	static constexpr uint64 kFNameKeySamsung   = 739036228;
 
@@ -215,6 +252,22 @@ private:
 		uint64 DecryptedPointer = EncryptedPointer ^ RotatedKey;
 
 		return DecryptedPointer;
+	}
+
+	bool IsWeakObjectPtrEncrypted() const
+	{
+		return MD7::Globals::GInSDKOffsets.WeakObjectProperty.SizeOf == 0x18;
+	}
+
+	int32 DecryptXignWeakPart(uintptr_t Address, uint32 Key, uint32 Shift) const
+	{
+		uint32 Values[3]{};
+		MD7::Globals::GMemory->ReadBytes(Address, Values, sizeof(Values));
+
+		if (!Values[0] && !Values[1] && !Values[2])
+			return 0;
+
+		return static_cast<int32>(Values[0] ^ Utils::Memory::Ror(Values[2] ^ Values[1] ^ Key, Shift));
 	}
 
 	void DecryptFNameUTF8(char* Data, int32_t Len) const

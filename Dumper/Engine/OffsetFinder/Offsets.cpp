@@ -3600,8 +3600,11 @@ void FInSDKOffsets::InitObjectItemSerialNumber()
 
 	this->FUObjectItem.SerialNumber = OffsetFinder::OffsetNotFound;
 
-	// Only the stock {ObjectIndex, ObjectSerialNumber} pair holds them as plain integers.
-	if (this->WeakObjectProperty.SizeOf != 0x8)
+	const FDecryptCallbacks::FWeakObjectPtrCallbacks& WeakHooks = MD7::Globals::GDecryptCallbacks.WeakObjectPtr;
+	const bool bHasWeakHooks                                    = !IsDecryptIdentity(WeakHooks.ObjectIndex) || !IsDecryptIdentity(WeakHooks.ObjectSerialNumber);
+
+	// Only the stock {ObjectIndex, ObjectSerialNumber} pair holds them as plain integers, unless a profile decodes them.
+	if (this->WeakObjectProperty.SizeOf != 0x8 && !bHasWeakHooks)
 	{
 		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitObjectItemSerialNumber: Weak object pointers are 0x{:X} bytes, not the stock pair, skipped.\n", this->WeakObjectProperty.SizeOf);
 		return;
@@ -3708,8 +3711,18 @@ void FInSDKOffsets::InitObjectItemSerialNumber()
 	const int32 NumObjects = ObjectArray::Num();
 	const int32 Stride     = std::max(1, NumObjects / kMaxObjectsToScan);
 
-	auto AddSample = [&](const FWeakSample& Sample)
+	// Bytes holds the weak pointer as read from Address; the hooks may read past the stock pair themselves.
+	auto AddSample = [&](uintptr_t Address, const uint8* Bytes)
 	{
+		FWeakSample Sample{};
+		std::memcpy(&Sample, Bytes, sizeof(Sample));
+
+		if (bHasWeakHooks)
+		{
+			Sample.Index        = WeakHooks.ObjectIndex({.Address = Address, .RawValue = Sample.Index});
+			Sample.SerialNumber = WeakHooks.ObjectSerialNumber({.Address = Address, .RawValue = Sample.SerialNumber});
+		}
+
 		if (Sample.Index <= 0 || Sample.Index >= NumObjects || Sample.SerialNumber <= 0)
 			return;
 
@@ -3741,7 +3754,7 @@ void FInSDKOffsets::InitObjectItemSerialNumber()
 		{
 			FWeakSample Sample{};
 			if (MD7::Globals::GMemory->ReadBytes(InstanceAddr + Offset, &Sample, sizeof(Sample)) == sizeof(Sample))
-				AddSample(Sample);
+				AddSample(InstanceAddr + Offset, reinterpret_cast<const uint8*>(&Sample));
 		}
 
 		for (const FWeakArray& Array : Weak.Arrays)
@@ -3767,9 +3780,8 @@ void FInSDKOffsets::InitObjectItemSerialNumber()
 
 			for (int32 Element = 0; Element < Count; Element++)
 			{
-				FWeakSample Sample{};
-				std::memcpy(&Sample, ArrayBytes.data() + static_cast<size_t>(Element) * Array.Stride, sizeof(Sample));
-				AddSample(Sample);
+				const size_t ElementAt = static_cast<size_t>(Element) * Array.Stride;
+				AddSample(Header.Data + ElementAt, ArrayBytes.data() + ElementAt);
 			}
 		}
 	}

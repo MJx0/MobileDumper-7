@@ -95,6 +95,7 @@ decrypts it. That includes the predefined functions (`GetFullName`, `IsA`, `GetF
 | --- | --- |
 | `FName` | `ComparisonIndex` → `GetComparisonIndex()`, `Number` → `GetNumber()` |
 | `UObject` | `Flags` → `GetFlags()`, `Index` → `GetIndex()`, `Class` → `GetClass()`, `Outer` → `GetOuter()` |
+| `FWeakObjectPtr` | `ObjectIndex` → `GetObjectIndex()`, `ObjectSerialNumber` → `GetObjectSerialNumber()` |
 | `UStruct` | `SuperStruct` → `GetSuperStruct()`, `Children` → `GetChildren()`, `ChildProperties` → `GetChildProperties()`, `Size` → `GetSize()`, `MinAlignment` → `GetMinAlignment()` |
 | `UClass` | `CastFlags` → `GetCastFlags()`, `ClassDefaultObject` → `GetClassDefaultObject()`, `ImplementedInterfaces` → `GetImplementedInterfaces()` |
 | `UFunction` | `FunctionFlags` → `GetFunctionFlags()` and `SetFunctionFlags(Value)`, `NumParams` → `GetNumParams()`, `ParamSize` → `GetParamSize()`, `ExecFunction` → `GetExecFunction()` |
@@ -161,6 +162,7 @@ to:
 
 - `.FName.CompIdx`, `.FName.Number`
 - `.UObject.Flags`, `.UObject.Index`, `.UObject.Class`, `.UObject.Outer`
+- `.WeakObjectPtr.ObjectIndex`, `.WeakObjectPtr.ObjectSerialNumber`
 - `.UStruct.SuperStruct`, `.UStruct.Children`, `.UStruct.ChildProperties`, `.UStruct.Size`, `.UStruct.MinAlignment`
 - `.UClass.CastFlags`, `.UClass.ClassDefaultObject`, `.UClass.ImplementedInterfaces`
 - `.UFunction.FunctionFlags`, `.UFunction.SetFunctionFlags`, `.UFunction.NumParams`, `.UFunction.ParamSize`, `.UFunction.ExecFunction`

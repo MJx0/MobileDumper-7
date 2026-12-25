@@ -69,6 +69,9 @@ namespace CppGeneratorUtils
 		    {"UObject", "Class", "GetClass", &Bodies.UObject.Class},
 		    {"UObject", "Outer", "GetOuter", &Bodies.UObject.Outer},
 
+		    {"FWeakObjectPtr", "ObjectIndex", "GetObjectIndex", &Bodies.WeakObjectPtr.ObjectIndex},
+		    {"FWeakObjectPtr", "ObjectSerialNumber", "GetObjectSerialNumber", &Bodies.WeakObjectPtr.ObjectSerialNumber},
+
 		    {"UStruct", "SuperStruct", "GetSuperStruct", &Bodies.UStruct.SuperStruct},
 		    {"UStruct", "Children", "GetChildren", &Bodies.UStruct.Children},
 		    {"UStruct", "ChildProperties", "GetChildProperties", &Bodies.UStruct.ChildProperties},
@@ -9280,15 +9283,20 @@ namespace FTextImpl
 	            .ReturnType     = "bool",
 	            .NameWithParams = "IsValid()",
 	            .Body           = bCheckSerialNumber ? R"({
-	if (ObjectSerialNumber == 0 || ObjectIndex < 0)
+	const int32 Index        = GetObjectIndex();
+	const int32 SerialNumber = GetObjectSerialNumber();
+
+	if (SerialNumber == 0 || Index < 0)
 		return false;
 
-	const FUObjectItem* Item = InSDKUtils::GetObjectItemByIndex(ObjectIndex);
+	const FUObjectItem* Item = InSDKUtils::GetObjectItemByIndex(Index);
 
-	return Item && Item->SerialNumber == ObjectSerialNumber && Item->GetObject() != nullptr;
+	return Item && Item->SerialNumber == SerialNumber && Item->GetObject() != nullptr;
 })"
 	                                                 : R"({
-	return ObjectIndex > 0 || (ObjectSerialNumber > 0 && ObjectIndex >= 0);
+	const int32 Index = GetObjectIndex();
+
+	return Index > 0 || (GetObjectSerialNumber() > 0 && Index >= 0);
 })",
 	            .bIsStatic      = false,
 	            .bIsConst       = true,
@@ -9298,12 +9306,15 @@ namespace FTextImpl
 	            .ReturnType     = "class UObject*",
 	            .NameWithParams = "Get()",
 	            .Body           = bCheckSerialNumber ? R"({
-	if (ObjectSerialNumber == 0 || ObjectIndex < 0)
+	const int32 Index        = GetObjectIndex();
+	const int32 SerialNumber = GetObjectSerialNumber();
+
+	if (SerialNumber == 0 || Index < 0)
 		return nullptr;
 
-	const FUObjectItem* Item = InSDKUtils::GetObjectItemByIndex(ObjectIndex);
+	const FUObjectItem* Item = InSDKUtils::GetObjectItemByIndex(Index);
 
-	if (!Item || Item->SerialNumber != ObjectSerialNumber)
+	if (!Item || Item->SerialNumber != SerialNumber)
 		return nullptr;
 
 	return Item->GetObject();
@@ -9311,7 +9322,7 @@ namespace FTextImpl
 	                                                 : R"({
 	if (!IsValid())
 		return nullptr;
-	return InSDKUtils::GetObjectByIndex(ObjectIndex);
+	return InSDKUtils::GetObjectByIndex(GetObjectIndex());
 })",
 	            .bIsStatic      = false,
 	            .bIsConst       = true,
@@ -9335,7 +9346,7 @@ namespace FTextImpl
 	            .NameWithParams = "operator==(const FWeakObjectPtr& Other)",
 	            .Body =
 	                R"({
-	return ObjectIndex == Other.ObjectIndex && ObjectSerialNumber == Other.ObjectSerialNumber;
+	return GetObjectIndex() == Other.GetObjectIndex() && GetObjectSerialNumber() == Other.GetObjectSerialNumber();
 })",
 	            .bIsStatic     = false,
 	            .bIsConst      = true,
@@ -9362,7 +9373,7 @@ namespace FTextImpl
 	if (!Other)
 		return Get() == nullptr;
 
-	return ObjectIndex == Other->GetIndex();
+	return GetObjectIndex() == Other->GetIndex();
 })",
 	            .bIsStatic     = false,
 	            .bIsConst      = true,
