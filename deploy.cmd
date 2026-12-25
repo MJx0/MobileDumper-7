@@ -216,19 +216,7 @@ IF "!REMOTE_ZIP!"=="" (
 	EXIT /B 1
 )
 
-:: The dumper names the zip <package>_v<version>_<timestamp>.zip (Generator::SetupDumperFolder) -
-:: package names don't contain underscores, so the first underscore-delimited token is the package.
-SET "ZIP_BASENAME="
-FOR %%F IN ("!REMOTE_ZIP!") DO SET "ZIP_BASENAME=%%~nF"
-SET "PACKAGE="
-FOR /F "tokens=1 delims=_" %%P IN ("!ZIP_BASENAME!") DO SET "PACKAGE=%%P"
-
-IF "!PACKAGE!"=="" (
-	CALL :err "Couldn't parse the package name from !REMOTE_ZIP!"
-	EXIT /B 1
-)
-
-SET "LOCAL_ZIP=%TEMP%\md7_dump_%PACKAGE%.zip"
+SET "LOCAL_ZIP=%TEMP%\md7_dump_%TS%.zip"
 IF EXIST "%LOCAL_ZIP%" DEL /F /Q "%LOCAL_ZIP%"
 
 :: -- Pull dump ----------------------------------------------------------------
@@ -241,6 +229,15 @@ IF !ERRORLEVEL! NEQ 0 EXIT /B 1
 
 CALL :info "Cleaning up remote output"
 CALL :run_root "rm -rf %REMOTE_OUTPUT%"
+
+:: From the dump's own log rather than the zip name: package names can contain underscores.
+SET "PACKAGE="
+FOR /F "tokens=2,*" %%A IN ('tar -xOf "%LOCAL_ZIP%" MobileDumper-7.log 2^>NUL ^| findstr /B /C:"Process Name: "') DO SET "PACKAGE=%%B"
+IF "!PACKAGE!"=="" (
+	CALL :err "Couldn't find the dumped package name in the dump log"
+	DEL /F /Q "%LOCAL_ZIP%"
+	EXIT /B 1
+)
 
 SET "DEST_DIR=%HERE%\Deploy\Android\%TS%\%PACKAGE%"
 IF !DUMP_STATUS! NEQ 0 SET "DEST_DIR=!DEST_DIR!-failed"
