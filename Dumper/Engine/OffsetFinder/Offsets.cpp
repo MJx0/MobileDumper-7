@@ -2913,7 +2913,7 @@ void FInSDKOffsets::InitDatatableRowMapOffset()
 
 	if (!DataTable)
 	{
-		MD7::Globals::GLogger.FmtWrite(ELogLevel::Warning, "InitDatatableRowMapOffset: [DataTable] Couldn't find \"DataTable\" class, assuming default layout.\n");
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Warning, "InitDatatableRowMapOffset: Couldn't find \"DataTable\" class, assuming default layout.\n");
 		this->UDataTable.RowMap = (MD7::Globals::GOffsets.UObject.Outer + UObjectOuterSize + RowStructSize);
 		return;
 	}
@@ -2922,12 +2922,113 @@ void FInSDKOffsets::InitDatatableRowMapOffset()
 
 	if (!RowStructProp)
 	{
-		MD7::Globals::GLogger.FmtWrite(ELogLevel::Warning, "InitDatatableRowMapOffset: [DataTable] Couldn't find \"RowStruct\" property, assuming default layout.\n");
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Warning, "InitDatatableRowMapOffset: Couldn't find \"RowStruct\" property, assuming default layout.\n");
 		this->UDataTable.RowMap = (MD7::Globals::GOffsets.UObject.Outer + UObjectOuterSize + RowStructSize);
 		return;
 	}
 
-	this->UDataTable.RowMap = RowStructProp.GetOffset() + RowStructProp.GetSize();
+	const int32 DefaultOffset = RowStructProp.GetOffset() + RowStructProp.GetSize();
+	this->UDataTable.RowMap   = DefaultOffset;
+
+	/*
+	 * RowMap is not reflected and some games insert hidden fields before it, so slots are judged by content in
+	 * loaded tables: TMap and TCompactMap both start with an element array whose first entry is a row name and
+	 * a pointer to row data.
+	 */
+	constexpr int32 kMaxDecidedTables = 64;
+	constexpr int32 kMaxMapElements   = 1 << 24;
+
+	const int32 PointerSize = static_cast<int32>(sizeof(void*));
+	const int32 ArraySize   = static_cast<int32>(sizeof(TArray<void*>));
+	const int32 ValueOffset = Utils::Memory::AlignUp(MD7::Globals::GOffsets.FName.SizeOf, PointerSize);
+	const int32 SearchStart = Utils::Memory::AlignUp(DefaultOffset, PointerSize);
+	const int32 SearchEnd   = DataTable.GetStructSize() - ArraySize;
+
+	std::vector<std::pair<int32, int32>> ReflectedRanges;
+	for (UEStruct Struct = DataTable; Struct; Struct = Struct.GetSuper())
+	{
+		for (UEProperty Property : Struct.GetProperties())
+			ReflectedRanges.emplace_back(Property.GetOffset(), Property.GetOffset() + Property.GetSize() * std::max(1, Property.GetArrayDim()));
+	}
+
+	auto OverlapsReflected = [&](int32 Offset) -> bool
+	{
+		return std::any_of(ReflectedRanges.begin(), ReflectedRanges.end(), [&](const std::pair<int32, int32>& Range)
+		                   { return Offset < Range.second && Offset + ArraySize > Range.first; });
+	};
+
+	auto IsRowMap = [&](uintptr_t Table, int32 Offset) -> bool
+	{
+		const TArray<void*> Elements = MD7::Globals::GMemory->Read<TArray<void*>>(Table + Offset);
+
+		if (!Elements.GetDataPtr() || Elements.Num() <= 0 || Elements.Max() < Elements.Num() || Elements.Max() > kMaxMapElements)
+			return false;
+
+		const uintptr_t FirstPair = reinterpret_cast<uintptr_t>(Elements.GetDataPtr());
+		if (!MD7::Globals::GMemory->IsAddressReadable(FirstPair))
+			return false;
+
+		const uintptr_t Row = MD7::Globals::GMemory->Read<uintptr_t>(FirstPair + ValueOffset);
+		if (!Row || !MD7::Globals::GMemory->IsAddressReadable(Row))
+			return false;
+
+		const std::string RowName = FName(reinterpret_cast<const void*>(FirstPair)).ToString();
+		if (RowName.empty() || RowName == "None" || RowName.size() > 1024)
+			return false;
+
+		return std::all_of(RowName.begin(), RowName.end(), [](char C) { return static_cast<uint8>(C) >= 0x20 && C != 0x7F; });
+	};
+
+	std::unordered_map<int32, int32> Votes;
+	int32 NumTables  = 0;
+	int32 NumDecided = 0;
+
+	for (UEObject Obj : ObjectArray())
+	{
+		if (NumDecided >= kMaxDecidedTables)
+			break;
+
+		if (Obj.HasAnyFlags(EObjectFlags::ClassDefaultObject) || !Obj.IsA(DataTable))
+			continue;
+
+		NumTables++;
+
+		const uintptr_t Table = reinterpret_cast<uintptr_t>(Obj.GetAddress());
+		int32 Match           = OffsetFinder::OffsetNotFound;
+		int32 NumMatches      = 0;
+
+		for (int32 Offset = SearchStart; Offset <= SearchEnd; Offset += PointerSize)
+		{
+			if (OverlapsReflected(Offset) || !IsRowMap(Table, Offset))
+				continue;
+
+			Match = Offset;
+			NumMatches++;
+		}
+
+		// Empty tables decide nothing.
+		if (NumMatches != 1)
+			continue;
+
+		Votes[Match]++;
+		NumDecided++;
+	}
+
+	if (Votes.size() != 1)
+	{
+		std::string Candidates;
+		for (const auto& [Offset, Count] : Votes)
+			Candidates += fmt::format(" +0x{:X} ({})", Offset, Count);
+
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitDatatableRowMapOffset: No single slot holds the rows in {} table(s), using +0x{:X} after RowStruct, candidates:{}\n",
+		                               NumTables, DefaultOffset, Candidates.empty() ? " none" : Candidates);
+		return;
+	}
+
+	this->UDataTable.RowMap = Votes.begin()->first;
+
+	MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "InitDatatableRowMapOffset: UDataTable::RowMap at +0x{:X}, found in {}/{} table(s)\n",
+	                               this->UDataTable.RowMap, NumDecided, NumTables);
 }
 
 void FInSDKOffsets::InitUEngineAndUWorld()
