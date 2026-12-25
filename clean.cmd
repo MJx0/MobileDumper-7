@@ -176,6 +176,10 @@ FOR %%T IN (!_TARGETS!) DO (
     )
 )
 
+:: Deepest first, so parents emptied by the removals above go too; rd without /s leaves non-empty ones.
+FOR /F "delims=" %%D IN ('dir /S /B /AD "!SCRIPT_DIR!\builds" 2^>NUL ^| sort /R') DO rd "%%D" 2>NUL
+rd "!SCRIPT_DIR!\builds" 2>NUL
+
 CALL :ok "Clean complete (!_REMOVED! removed)."
 EXIT /B 0
 
