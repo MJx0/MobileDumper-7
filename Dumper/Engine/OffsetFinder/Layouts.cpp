@@ -693,6 +693,72 @@ namespace LayoutDetection
 		}
 
 		/*
+		 * Used when chunk 1's first slot is empty, as it is once its objects have been freed.
+		 *
+		 * Chunk 0's leading run of objects that report their own slot proves the chunk holds at
+		 * least that many slots, so every later chunk can be searched up to that bound without
+		 * reading past its end. Any live object there at slot i of chunk c, reporting index R,
+		 * gives ElementsPerChunk = (R - i) / c. Returns 0 if no such object is found.
+		 */
+		int32 SearchElementsPerChunk(uintptr_t ChunksBase, int32 ChunkCount, const FItemLayout& Item)
+		{
+			uintptr_t FirstChunk = 0;
+			if (!SafeRead(ChunksBase, FirstChunk))
+				return 0;
+
+			FirstChunk = MD7::Globals::GDecryptCallbacks.ChunkedObjects.Chunk({.Address = ChunksBase, .Index = 0, .RawValue = FirstChunk});
+
+			int32 Bound = 0;
+			while (Bound < kMaxElementsPerChunk)
+			{
+				const uintptr_t Object = ReadObjectAt(GetFixedItemAddr(FirstChunk, Item.ItemSize, Bound), Item);
+
+				int32 Reported = 0;
+				if (!IsLikelyUObject(Object) || !ReadObjectIndex(Object, Item.IndexOffset, Reported) || Reported != Bound)
+					break;
+
+				Bound++;
+			}
+
+			// Every chunk holds at least the minimum, whatever chunk 0 showed.
+			Bound = std::max(Bound, kMinElementsPerChunk);
+
+			for (int32 Chunk = 1; Chunk < ChunkCount; Chunk++)
+			{
+				const uintptr_t ChunkSlot = ChunksBase + static_cast<uintptr_t>(Chunk) * kPtrSize;
+
+				uintptr_t ChunkAddr = 0;
+				if (!SafeRead(ChunkSlot, ChunkAddr))
+					continue;
+
+				ChunkAddr = MD7::Globals::GDecryptCallbacks.ChunkedObjects.Chunk({.Address = ChunkSlot, .Index = Chunk, .RawValue = ChunkAddr});
+				if (!IsReadable(ChunkAddr))
+					continue;
+
+				for (int32 Slot = 0; Slot < Bound; Slot++)
+				{
+					const uintptr_t Object = ReadObjectAt(GetFixedItemAddr(ChunkAddr, Item.ItemSize, Slot), Item);
+					if (!IsLikelyUObject(Object))
+						continue;
+
+					int32 Reported = 0;
+					if (!ReadObjectIndex(Object, Item.IndexOffset, Reported))
+						continue;
+
+					const int64 Span = static_cast<int64>(Reported) - Slot;
+					if (Span <= 0 || Span % Chunk != 0)
+						continue;
+
+					const int64 ElementsPerChunk = Span / Chunk;
+					if (ElementsPerChunk >= Bound && ElementsPerChunk <= kMaxElementsPerChunk)
+						return static_cast<int32>(ElementsPerChunk);
+				}
+			}
+
+			return 0;
+		}
+
+		/*
 		 * Preferred source: the first object of chunk 1 reports index ElementsPerChunk by
 		 * definition, which reads the stride straight out of live data.
 		 *
@@ -718,6 +784,10 @@ namespace LayoutDetection
 					    Observed >= kMinElementsPerChunk && Observed <= kMaxElementsPerChunk)
 						return Observed;
 				}
+
+				const int32 Searched = SearchElementsPerChunk(ChunksBase, ChunkCount, Item);
+				if (Searched != 0)
+					return Searched;
 			}
 
 			auto Overlaps = [ObjectsOffset](size_t Offset) -> bool
