@@ -2,11 +2,21 @@
 
 #include "MemoryAndroid.h"
 
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <dlfcn.h>
+#include <linux/futex.h>
+#include <mutex>
+#include <sys/syscall.h>
+#include <thread>
+#include <vector>
 
 #include <fcntl.h>
 
@@ -14,6 +24,93 @@
 
 #include "../Settings.h"
 #include "../Utils/Logger.h"
+
+namespace ThreadParking
+{
+	// Real-time signal that parks a thread until the dumper releases it. Real-time signals are queued,
+	// and nothing in the target is expected to claim one this high.
+	int ParkSignal()
+	{
+		return SIGRTMAX - 3;
+	}
+
+	constexpr int kParkTimeoutMs = 3000;
+
+	// 1 while threads must stay parked, 0 once they may continue. Doubles as the futex word.
+	std::atomic<int32_t> GParkHold{0};
+
+	// Threads currently inside the park handler.
+	std::atomic<int32_t> GParkedCount{0};
+
+	// Only async-signal-safe calls: atomics and futex.
+	void ParkHandler(int)
+	{
+		const int SavedErrno = errno;
+
+		GParkedCount.fetch_add(1, std::memory_order_acq_rel);
+
+		while (GParkHold.load(std::memory_order_acquire) != 0)
+			syscall(SYS_futex, reinterpret_cast<int32_t*>(&GParkHold), FUTEX_WAIT_PRIVATE, 1, nullptr, nullptr, 0);
+
+		GParkedCount.fetch_sub(1, std::memory_order_acq_rel);
+
+		errno = SavedErrno;
+	}
+
+	void InstallParkHandler()
+	{
+		static std::once_flag Once;
+
+		std::call_once(Once, []
+		{
+			struct sigaction Action = {};
+			Action.sa_handler       = ParkHandler;
+			Action.sa_flags         = SA_RESTART;
+			sigemptyset(&Action.sa_mask);
+			sigaction(ParkSignal(), &Action, nullptr);
+		});
+	}
+
+	bool WaitForParkedCount(int32_t Expected, bool bAtLeast)
+	{
+		const auto Deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kParkTimeoutMs);
+
+		while (std::chrono::steady_clock::now() < Deadline)
+		{
+			const int32_t Parked = GParkedCount.load(std::memory_order_acquire);
+			if (bAtLeast ? Parked >= Expected : Parked <= Expected)
+				return true;
+
+			std::this_thread::sleep_for(std::chrono::microseconds(200));
+		}
+
+		return false;
+	}
+
+	/// @brief Thread ids of this process other than the caller and the main (UI) thread.
+	std::vector<pid_t> GetOtherThreadIds()
+	{
+		std::vector<pid_t> Tids;
+
+		DIR* Dir = opendir("/proc/self/task");
+		if (!Dir)
+			return Tids;
+
+		const pid_t Self = static_cast<pid_t>(syscall(SYS_gettid));
+		const pid_t Main = getpid();
+
+		while (const dirent* Entry = readdir(Dir))
+		{
+			const pid_t Tid = static_cast<pid_t>(std::atoi(Entry->d_name));
+
+			if (Tid > 0 && Tid != Self && Tid != Main)
+				Tids.push_back(Tid);
+		}
+
+		closedir(Dir);
+		return Tids;
+	}
+}
 
 FMemoryAndroid::~FMemoryAndroid()
 {
@@ -34,6 +131,38 @@ void FMemoryAndroid::SuspendTarget()
 	if (bIsSuspended || ProcessId <= 0)
 		return;
 
+	// Stopping our own process would stop the dumper too, so every other thread is parked instead.
+	// The main thread keeps running so the app stays responsive to the system.
+	if (ProcessId == getpid())
+	{
+		ThreadParking::InstallParkHandler();
+
+		ThreadParking::GParkHold.store(1, std::memory_order_release);
+
+		const std::vector<pid_t> Tids = ThreadParking::GetOtherThreadIds();
+		int32_t Signalled             = 0;
+
+		for (const pid_t Tid : Tids)
+		{
+			if (syscall(SYS_tgkill, ProcessId, Tid, ThreadParking::ParkSignal()) == 0)
+				Signalled++;
+		}
+
+		// A thread that blocks the signal never parks; the rest are enough to quiet the target.
+		const bool bAllParked = ThreadParking::WaitForParkedCount(Signalled, true);
+
+		bIsSuspended = true;
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "Suspended {} of {} game thread(s).\n", ThreadParking::GParkedCount.load(), Signalled);
+
+		if (!bAllParked)
+			MD7::Globals::GLogger.FmtWrite(ELogLevel::Warning, "SuspendTarget: {} thread(s) did not park in time and keep running.\n", Signalled - ThreadParking::GParkedCount.load());
+
+		if (!MemoryRegionsCache.empty())
+			RefreshMemory();
+
+		return;
+	}
+
 	if (kill(ProcessId, SIGSTOP) != 0)
 	{
 		MD7::Globals::GLogger.FmtWrite(ELogLevel::Warning, "Failed to suspend process {}: {}\n", ProcessId, strerror(errno));
@@ -52,6 +181,19 @@ void FMemoryAndroid::ResumeTarget()
 {
 	if (!bIsSuspended)
 		return;
+
+	if (ProcessId == getpid())
+	{
+		ThreadParking::GParkHold.store(0, std::memory_order_release);
+		syscall(SYS_futex, reinterpret_cast<int32_t*>(&ThreadParking::GParkHold), FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr, nullptr, 0);
+
+		if (!ThreadParking::WaitForParkedCount(0, false))
+			MD7::Globals::GLogger.FmtWrite(ELogLevel::Warning, "ResumeTarget: {} thread(s) are still leaving the park handler.\n", ThreadParking::GParkedCount.load());
+
+		bIsSuspended = false;
+		MD7::Globals::GLogger.FmtWrite(ELogLevel::Info, "Resumed game threads.\n");
+		return;
+	}
 
 	if (kill(ProcessId, SIGCONT) != 0)
 	{
