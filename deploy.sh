@@ -2,7 +2,7 @@
 #
 # Android (ADB):
 # Builds, pushes and executes the dumper executable to dump a live game
-# Pulls the dump to Tests/Android/<package>/, or <package>-failed/ when the dump failed
+# Pulls the dump to Deploy/Android/<timestamp>/<package>/, or <package>-failed/ when the dump failed
 #
 # iOS (Theos):
 # Builds and installs the dumper tweak onto a jailbroken device over Theos.
@@ -172,8 +172,10 @@ deploy_android() {
 	}
 
 	local remote_exe="/data/local/tmp/MobileDumper-7-${arch}"
-	# Timestamped so a concurrent/previous run's output under /data/local/tmp isn't clobbered.
-	local remote_output="/data/local/tmp/md7_dumps_$(date '+%Y%m%d_%H%M%S')"
+	# Timestamped so a concurrent/previous run's output, remote or pulled, isn't clobbered.
+	local stamp
+	stamp="$(date '+%Y%m%d-%H%M%S')"
+	local remote_output="/data/local/tmp/md7_dumps_${stamp}"
 	local log_file
 	log_file="$(mktemp -t md7_deploy)"
 
@@ -232,15 +234,9 @@ deploy_android() {
 	info "Cleaning up remote output"
 	run_root "rm -rf ${remote_output}"
 
-	# Kept apart so a failed dump doesn't replace the last good one.
-	local dest_dir="$HERE/Tests/Android/$package"
+	local dest_dir="$HERE/Deploy/Android/$stamp/$package"
 	if [[ $dump_status -ne 0 ]]; then
 		dest_dir+="-failed"
-	fi
-
-	if [[ -d "$dest_dir" ]]; then
-		info "Replacing existing $dest_dir"
-		rm -rf "$dest_dir"
 	fi
 
 	mkdir -p "$dest_dir"

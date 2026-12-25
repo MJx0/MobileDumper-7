@@ -19,7 +19,7 @@ setlocal enabledelayedexpansion
 ::
 :: Android (ADB):
 :: Builds, pushes and executes the dumper executable to dump a live game
-:: Pulls the dump to Tests\Android\<package>\, or <package>-failed\ when the dump failed
+:: Pulls the dump to Deploy\Android\<timestamp>\<package>\, or <package>-failed\ when the dump failed
 ::
 :: iOS (Theos):
 :: iOS Theos installs are macOS/Linux only - see deploy.sh.
@@ -167,7 +167,7 @@ IF "!ROOT_MODE!"=="direct" ( CALL :info "Root access: adb root" ) ELSE ( CALL :i
 
 SET "REMOTE_EXE=/data/local/tmp/MobileDumper-7-%ARCH%"
 
-:: Timestamped so a concurrent/previous run's output under /data/local/tmp isn't clobbered.
+:: Timestamped so a concurrent/previous run's output, remote or pulled, isn't clobbered.
 SET "TS="
 FOR /F "delims=" %%T IN ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') DO SET "TS=%%T"
 SET "REMOTE_OUTPUT=/data/local/tmp/md7_dumps_%TS%"
@@ -237,26 +237,14 @@ IF !ERRORLEVEL! NEQ 0 EXIT /B 1
 CALL :info "Cleaning up remote output"
 CALL :run_root "rm -rf %REMOTE_OUTPUT%"
 
-:: Kept apart so a failed dump doesn't replace the last good one.
-SET "DEST_DIR=%HERE%\Tests\Android\%PACKAGE%"
+SET "DEST_DIR=%HERE%\Deploy\Android\%TS%\%PACKAGE%"
 IF !DUMP_STATUS! NEQ 0 SET "DEST_DIR=!DEST_DIR!-failed"
 
-IF EXIST "%DEST_DIR%" (
-	CALL :info "Replacing existing %DEST_DIR%"
-	rmdir /s /q "%DEST_DIR%"
-)
-
-:: rmdir can leave NTFS in a brief "pending delete" state - retry mkdir past it.
-SET "_MKDIR_TRY=0"
-:mkdir_retry
 mkdir "%DEST_DIR%" 2>NUL
-IF EXIST "%DEST_DIR%" GOTO :mkdir_done
-SET /A _MKDIR_TRY+=1
-IF !_MKDIR_TRY! LSS 5 (
-	CALL :sleep_sec 1
-	GOTO :mkdir_retry
+IF NOT EXIST "%DEST_DIR%" (
+	CALL :err "Couldn't create %DEST_DIR%"
+	EXIT /B 1
 )
-:mkdir_done
 
 CALL :info "Unpacking into %DEST_DIR%"
 :: tar avoids Expand-Archive's 260-char MAX_PATH failures on deep SDK paths.
