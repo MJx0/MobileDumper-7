@@ -2842,6 +2842,84 @@ namespace
 		      reinterpret_cast<uintptr_t>(Viewport->World), reinterpret_cast<uintptr_t>(World));
 	}
 
+	// NumParams and ParamSize are only in the SDK when the dumper found them.
+	template<typename FunctionType>
+	void CheckFunctionParams(FunctionType* Func, int32_t ExpectedParams, int32_t ExpectedSize)
+	{
+		if constexpr (requires(FunctionType* F) { F->GetNumParams(); })
+			Check(Func->GetNumParams() == ExpectedParams, "UFunction::NumParams counts the parameters", "%d", static_cast<int32_t>(Func->GetNumParams()));
+
+		if constexpr (requires(FunctionType* F) { F->GetParamSize(); })
+			Check(Func->GetParamSize() == ExpectedSize, "UFunction::ParamSize is the parameters' size", "0x%X", static_cast<int32_t>(Func->GetParamSize()));
+	}
+
+	// Each class's interface list reads as an array of interface classes.
+	template<typename ClassType>
+	void CheckImplementedInterfaces()
+	{
+		Section("Implemented Interfaces");
+
+		if constexpr (!requires(ClassType* Class) { Class->GetImplementedInterfaces(); })
+		{
+			Info("UClass::ImplementedInterfaces was not found by the dumper, skipping");
+		}
+		else
+		{
+			constexpr int32_t kMaxClasses = 256;
+			constexpr int32_t kMaxEntries = 1024;
+
+			SDK::TUObjectArray* Objects = SDK::InSDKUtils::GetGObjects();
+			const int32_t Num           = Objects->Num();
+
+			int32_t Classes   = 0;
+			int32_t BadArrays = 0;
+			int32_t Entries   = 0;
+			int32_t Good      = 0;
+
+			for (int32_t i = 0; i < Num && Classes < kMaxClasses; i++)
+			{
+				SDK::UObject* Obj = SDK::InSDKUtils::GetObjectByIndex(i);
+
+				if (!IsPlausibleObject(Obj) || Obj->IsDefaultObject() || !Obj->IsA(ClassType::StaticClass()))
+					continue;
+
+				auto Interfaces     = static_cast<ClassType*>(Obj)->GetImplementedInterfaces();
+				const int32_t Count = Interfaces.Num();
+
+				if (Count == 0)
+					continue;
+
+				Classes++;
+
+				if (Count < 0 || Count > kMaxEntries || Interfaces.Max() < Count
+				    || !Host::IsReadable(reinterpret_cast<uintptr_t>(Interfaces.GetDataPtr()), Count * sizeof(*Interfaces.GetDataPtr())))
+				{
+					BadArrays++;
+					continue;
+				}
+
+				for (int32_t j = 0; j < Count; j++)
+				{
+					Entries++;
+
+					SDK::UClass* Interface = Interfaces.GetDataPtr()[j].Class;
+
+					if (IsPlausibleStruct(Interface) && Interface->IsSubclassOf(SDK::IInterface::StaticClass()))
+						Good++;
+				}
+			}
+
+			if (Classes == 0)
+			{
+				Info("No class implements an interface yet, skipping");
+				return;
+			}
+
+			Check(BadArrays == 0, "UClass::ImplementedInterfaces reads as an array", "%d class(es)", Classes);
+			Check(Entries > 0 && Good == Entries, "Implemented interfaces are interface classes", "%d/%d", Good, Entries);
+		}
+	}
+
 	// Calls a pure native function through ProcessEvent: a wrong vtable index faults or returns something else.
 	void CheckProcessEvent()
 	{
@@ -2861,6 +2939,8 @@ namespace
 
 		if (!Check(AddIntInt->GetSize() == static_cast<int32_t>(sizeof(FAddIntIntParms)), "Add_IntInt takes (int32, int32) -> int32", "ParmsSize=%d", AddIntInt->GetSize()))
 			return;
+
+		CheckFunctionParams(AddIntInt, 3, static_cast<int32_t>(sizeof(FAddIntIntParms)));
 
 		SDK::UObject* Cdo = MathLibrary->GetClassDefaultObject();
 
@@ -2955,6 +3035,7 @@ namespace
 		RunGroup("Object Iteration", [&] { CheckObjectIteration(Num, Sample); });
 		RunGroup("FNames", [&] { CheckNames(Sample); });
 		RunGroup("Classes & Hierarchy", [&] { CheckClassesAndHierarchy(); });
+		RunGroup("Implemented Interfaces", [&] { CheckImplementedInterfaces<SDK::UClass>(); });
 		RunGroup("Outer Chains", [&] { CheckOuterChain(Sample); });
 		RunGroup("Engine Globals", [&] { CheckEngineGlobals(); });
 		RunGroup("Engine Accessors", [&] { CheckEngineAccessors(); });
@@ -4423,6 +4504,81 @@ void CppGenerator::InitPredefinedMembers()
 		{
 			Member.Type = "FNativeFuncPtr";
 			break;
+		}
+	}
+
+	// Fields the dumper reads through a hook are emitted too, so the SDK reads them through the same getters.
+	{
+		auto MakeHookedMember = [](std::string Type, std::string Name, int32 Offset, int32 Size, int32 Alignment) -> PredefinedMember
+		{
+			return PredefinedMember{
+			    .Comment           = "NOT AUTO-GENERATED PROPERTY",
+			    .Type              = std::move(Type),
+			    .Name              = std::move(Name),
+			    .Offset            = Offset,
+			    .Size              = Size,
+			    .ArrayDim          = 0x1,
+			    .Alignment         = Alignment,
+			    .bIsStatic         = false,
+			    .bIsZeroSizeMember = false,
+			    .bIsBitField       = false,
+			    .BitIndex          = 0xFF};
+		};
+
+		// Skipped where the offset is unknown, or where a reflected or predefined member already holds the bytes.
+		auto CanAdd = [](const UEStruct& Struct, const PredefinedElements& Predefs, int32 Offset, int32 Size) -> bool
+		{
+			if (Offset == -1)
+				return false;
+
+			for (const UEProperty& Property : Struct.GetProperties())
+			{
+				if (Property.GetOffset() < Offset + Size && Offset < Property.GetOffset() + Property.GetSize())
+					return false;
+			}
+
+			for (const PredefinedMember& Member : Predefs.Members)
+			{
+				if (!Member.bIsStatic && Member.Offset < Offset + Size && Offset < Member.Offset + Member.Size)
+					return false;
+			}
+
+			return true;
+		};
+
+		const UEClass FunctionClass = ObjectArray::FindClassFast("Function");
+		const int32 NumParamsOffset = MD7::Globals::GOffsets.UFunction.NumParams;
+		const int32 ParamSizeOffset = MD7::Globals::GOffsets.UFunction.ParamSize;
+
+		if (CanAdd(FunctionClass, UFunctionPredefs, NumParamsOffset, sizeof(uint8)))
+			UFunctionPredefs.Members.push_back(MakeHookedMember("uint8", "NumParams", NumParamsOffset, sizeof(uint8), alignof(uint8)));
+
+		if (CanAdd(FunctionClass, UFunctionPredefs, ParamSizeOffset, sizeof(uint16)))
+			UFunctionPredefs.Members.push_back(MakeHookedMember("uint16", "ParamSize", ParamSizeOffset, sizeof(uint16), alignof(uint16)));
+
+		SortMembers(UFunctionPredefs.Members);
+
+		const UEClass ClassClass          = ObjectArray::FindClassFast("Class");
+		PredefinedElements& UClassPredefs = PredefinedMembers[ClassClass.GetIndex()];
+		const int32 InterfacesOffset      = MD7::Globals::GOffsets.UClass.ImplementedInterfaces;
+
+		if (CanAdd(ClassClass, UClassPredefs, InterfacesOffset, sizeof(TArray<int>)))
+		{
+			UClassPredefs.Members.push_back(PredefinedMember{
+			    .Comment           = "NOT AUTO-GENERATED PROPERTY",
+			    .Type              = "struct FImplementedInterface { class UClass* Class; int32 PointerOffset; bool bImplementedByK2; }",
+			    .Name              = "",
+			    .Offset            = 0x0,
+			    .Size              = 0x0,
+			    .ArrayDim          = 0x1,
+			    .Alignment         = 0x0,
+			    .bIsStatic         = true,
+			    .bIsZeroSizeMember = true,
+			    .bIsBitField       = false,
+			    .BitIndex          = 0xFF});
+			UClassPredefs.Members.push_back(MakeHookedMember("class TArray<FImplementedInterface>", "ImplementedInterfaces", InterfacesOffset, sizeof(TArray<int>), alignof(TArray<int>)));
+
+			SortMembers(UClassPredefs.Members);
 		}
 	}
 

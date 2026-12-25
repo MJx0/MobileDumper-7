@@ -348,10 +348,11 @@ running game. The `TestSuit` purpose is to check that the SDK's layout is intern
 | Object Iteration | A sample of objects have normal, readable names |
 | FNames | Name lookups work, and both ways of looking up a name agree |
 | Classes & Hierarchy | Engine classes can be found by name, type checks work, and class inheritance resolves |
+| Implemented Interfaces | `UClass::ImplementedInterfaces` reads as an array, and every entry is an interface class |
 | Outer Chains | Every object's owner chain ends properly instead of looping or going nowhere |
 | Engine Globals | The engine and world objects, if found, are valid |
 | Engine Accessors | `UEngine::GetEngine()` and `UWorld::GetWorld()` return live objects, with and without the static offsets |
-| ProcessEvent | Calling `KismetMathLibrary.Add_IntInt` through `ProcessEvent` returns the right sum, which proves the vtable index |
+| ProcessEvent | `UFunction::NumParams` and `ParamSize` match `Add_IntInt`, and calling it through `ProcessEvent` returns the right sum, which proves the vtable index |
 
 A failed check is logged as one `[FAIL]` line rather than crashing the run. The log ends with
 either `ALL N CHECKS PASSED` or `N OF M CHECKS FAILED`.
