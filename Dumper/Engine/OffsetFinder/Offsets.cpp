@@ -3897,7 +3897,8 @@ void FInSDKOffsets::InitProcessEvent()
 {
 	/* ---- Detection tuning ---- */
 	constexpr int32 kMaxVTableEntries = 100;   // virtual slots probed
-	constexpr int32 kScanBytes        = 0x400; // bytes of each virtual decoded before next-function detection kicks in
+	constexpr int32 kScanBytes        = 0x1000; // bytes of each virtual decoded before next-function detection kicks in
+	constexpr int32 kMinScanBytes     = 0x400;  // readable bytes a slot needs to be decoded at all
 	constexpr int32 kMinScore         = 4;     // distinct signals required to accept a slot
 	constexpr int32 kMinStorePairs    = 3;     // callee-saved STP pairs expected in a ProcessEvent prologue (ARM64)
 
@@ -4207,8 +4208,17 @@ void FInSDKOffsets::InitProcessEvent()
 		FSignals Signals;
 		FScanTrace Trace;
 
-		std::vector<uint8_t> Code(kScanBytes, 0);
-		if (!MD7::Globals::GMemory->IsAddressReadable(FuncAddr, kScanBytes) || !MD7::Globals::GMemory->ReadBytes(FuncAddr, Code.data(), Code.size()))
+		/* A function close to the end of its region is decoded up to the last readable page. */
+		constexpr uintptr_t kPageSize = 0x1000;
+		size_t ReadableBytes = kScanBytes;
+		while (ReadableBytes >= static_cast<size_t>(kMinScanBytes) && !MD7::Globals::GMemory->IsAddressReadable(FuncAddr, ReadableBytes))
+		{
+			const uintptr_t PrevPage = (FuncAddr + ReadableBytes - 1) & ~(kPageSize - 1);
+			ReadableBytes = PrevPage > FuncAddr ? static_cast<size_t>(PrevPage - FuncAddr) : 0;
+		}
+
+		std::vector<uint8_t> Code(ReadableBytes, 0);
+		if (ReadableBytes < static_cast<size_t>(kMinScanBytes) || !MD7::Globals::GMemory->ReadBytes(FuncAddr, Code.data(), Code.size()))
 		{
 			Trace.bUnreadable = true;
 			if (OutTrace)
@@ -4540,7 +4550,7 @@ void FInSDKOffsets::InitProcessEvent()
 			                               "InitProcessEvent: [{:3}] 0x{:X} scored 0 - fewer than 0x{:X} readable bytes, not decoded at all\n",
 			                               Index,
 			                               CodeAddr,
-			                               kScanBytes);
+			                               kMinScanBytes);
 		}
 		else
 		{
