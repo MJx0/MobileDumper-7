@@ -13,6 +13,7 @@ AndKittyInjector
 SDKTest/
 Tests/
 Deploy/
+Sweeps/
 sweep-output/
 
 __pycache__/
