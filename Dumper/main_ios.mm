@@ -363,6 +363,10 @@ void RunDump(KittyAlertView* WaitingAlert, bool bSuspend)
 {
 	auto StartTime = std::chrono::high_resolution_clock::now();
 
+	// The menu can start several dumps in one session; each log and console view starts with its own dump.
+	MD7::Globals::GLogger.StartPendingCapture();
+	[[KittyConsoleOverlay sharedConsole] clearLogs];
+
 	EnsureSDKGenerationPath();
 
 	{
